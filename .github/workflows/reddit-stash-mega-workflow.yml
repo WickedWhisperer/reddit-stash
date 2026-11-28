@@ -23,9 +23,8 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         timeout-minutes: 1
-
       - name: Install ffmpeg
         run: |
           sudo apt-get update
@@ -36,11 +35,10 @@ jobs:
         uses: trufflesecurity/trufflehog@main
         with:
           extra_args: --only-verified
-
       - name: Verify critical scripts exist
         run: |
           missing=0
-          for script in reddit_stash.py storage_utils.py; do
+          for script in reddit_stash.py storage_utils.py scripts/install_rclone_mega.sh; do
             if [ ! -f "$script" ]; then
               echo "::error::Missing critical script: $script"
               missing=$((missing + 1))
@@ -50,7 +48,6 @@ jobs:
             exit 1
           fi
           echo "All critical scripts verified."
-
       - name: Create semi-annual cache key
         id: cache-key
         run: |
@@ -61,12 +58,11 @@ jobs:
           echo "Using cache key: ${year}-H${half_year}"
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: 'pip'
           cache-dependency-path: requirements.txt
-
       - name: Install dependencies
         env:
           PIP_DISABLE_PIP_VERSION_CHECK: 1
@@ -79,12 +75,8 @@ jobs:
 
       - name: Verify ffmpeg is installed
         run: ffmpeg -version
-
-      - name: Install rclone
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y rclone
-          rclone version
+      - name: Install rclone with MEGA backend
+        run: bash scripts/install_rclone_mega.sh
 
       - name: Download archive from MEGA
         id: download
@@ -95,7 +87,6 @@ jobs:
           MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
           MEGA_2FA: ${{ secrets.MEGA_2FA }}
         run: python storage_utils.py --download
-
       - name: Run Reddit Stash Script
         id: scrape
         timeout-minutes: 90
@@ -113,13 +104,13 @@ jobs:
           MEDIA_TRACE: "1"
           PYTHONUNBUFFERED: "1"
         run: python reddit_stash.py
-
       - name: Upload updated archive to MEGA
-        if: ${{ always() && steps.download.outcome == 'success' && steps.scrape.outcome != 'cancelled' }}
+        # Keep partial successful saves if the scraper fails, but only after a
+        # successful initial download. Never upload after cancellation.
+        if: ${{ always() && steps.download.outcome == 'success' && (steps.scrape.outcome == 'success' || steps.scrape.outcome == 'failure') }}
         env:
           STORAGE_PROVIDER: mega
           MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
           MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
           MEGA_2FA: ${{ secrets.MEGA_2FA }}
-        run: |
-          python storage_utils.py --upload
+        run: python storage_utils.py --upload
