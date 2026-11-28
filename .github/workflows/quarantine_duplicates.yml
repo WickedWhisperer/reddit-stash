@@ -20,7 +20,6 @@ on:
         required: false
         type: boolean
         default: false
-
 jobs:
   quarantine:
     runs-on: ubuntu-latest
@@ -33,31 +32,26 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install rclone
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y rclone
-          rclone version
-
+      - name: Install rclone with MEGA backend
+        run: bash scripts/install_rclone_mega.sh
       - name: Configure Mega remote
         env:
           MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
           MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+          MEGA_2FA: ${{ secrets.MEGA_2FA }}
         run: |
           set -euo pipefail
           if [ -z "${MEGA_EMAIL:-}" ] || [ -z "${MEGA_PASSWORD:-}" ]; then
             echo "::error::MEGA_EMAIL / MEGA_PASSWORD secrets are not set."
             exit 1
           fi
-          rclone config create mega mega user "$MEGA_EMAIL" pass "$MEGA_PASSWORD" --non-interactive
-
-      # NOTE: this deliberately does NOT do a full `rclone copy` of the
-      # archive anymore. That downloads every byte of every file (multi-GB,
-      # throttled hard by Mega's free-tier bandwidth cap) just to find a
-      # handful of duplicates. mega_dedupe_remote.py lists file metadata
-      # (path + size) with `rclone lsjson`, which transfers no file content,
-      # and only downloads the small number of actual candidate duplicates
-      # to verify them with a real hash before deleting anything.
+          args=(config create mega mega user "$MEGA_EMAIL" pass "$MEGA_PASSWORD" --non-interactive)
+          if [ -n "${MEGA_2FA:-}" ]; then
+            args+=(2fa "$MEGA_2FA")
+          fi
+          rclone "${args[@]}"
+      # This workflow lists remote metadata and downloads only candidate
+      # duplicates for hash verification; it does not copy the whole archive.
       - name: Find & quarantine duplicates directly on Mega
         run: |
           set -euo pipefail
@@ -65,7 +59,6 @@ jobs:
             --manifest quarantine_manifest.txt \
             ${{ inputs.skip_verify && '--skip-verify' || '' }} \
             ${{ inputs.apply && '--apply' || '' }}
-
       - name: Upload manifest
         if: always()
         uses: actions/upload-artifact@v4
