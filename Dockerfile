@@ -6,7 +6,6 @@ FROM python:${PYTHON_VERSION}-slim
 ARG BUILD_DATE
 ARG VCS_REF
 ARG VERSION=local
-
 LABEL org.opencontainers.image.title="Reddit Stash" \
       org.opencontainers.image.description="Archive Reddit posts and comments to local and cloud storage" \
       org.opencontainers.image.url="https://github.com/WickedWhisperer/reddit-stash" \
@@ -16,7 +15,6 @@ LABEL org.opencontainers.image.title="Reddit Stash" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.authors="WickedWhisperer"
-
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -26,15 +24,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HEALTHCHECK_MAX_AGE_SECONDS=86400
 
 WORKDIR /app
-
-# rclone is required by the MEGA provider. boto3 enables the optional S3 provider.
+# The distro rclone package may omit optional backends such as MEGA. Install
+# the upstream rclone binary and verify MEGA support before building the app.
+COPY scripts/install_rclone_mega.sh /tmp/install_rclone_mega.sh
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      gcc libc6-dev ffmpeg rclone ca-certificates \
+      gcc libc6-dev ffmpeg ca-certificates curl unzip \
+    && bash /tmp/install_rclone_mega.sh \
+    && rm -f /tmp/install_rclone_mega.sh \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt requirements-s3.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt -r requirements-s3.txt
-
 COPY . .
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
@@ -43,14 +43,11 @@ RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
     && chown -R appuser:appuser /app
 
 USER appuser
-
 # The default archive roots in settings.ini and mega_settings.ini are both persisted.
 VOLUME ["/app/reddit_dropbox", "/app/reddit_mega"]
-
 # The application updates this file only after a fully successful scraper run.
 # The long start period accommodates first-time API setup and large first archives.
 HEALTHCHECK --interval=5m --timeout=10s --start-period=6h --retries=2 \
   CMD python -c "import os,sys,time; p=os.environ.get('REDDIT_STASH_HEARTBEAT_FILE','/app/runtime/last_successful_run'); age=int(os.environ.get('HEALTHCHECK_MAX_AGE_SECONDS','93600')); sys.exit(0 if os.path.isfile(p) and time.time()-os.path.getmtime(p) <= age else 1)"
-
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["reddit_stash.py"]
