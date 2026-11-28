@@ -21,12 +21,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
       - name: Install ffmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-
       - name: Detect storage provider
         id: storage
         env:
@@ -44,20 +42,16 @@ jobs:
           esac
           echo "provider=$provider" >> "$GITHUB_OUTPUT"
           echo "Using storage provider: $provider"
-
-      - name: Install rclone
+      - name: Install rclone with MEGA backend
         if: steps.storage.outputs.provider == 'mega'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y rclone
-          rclone version
+        run: bash scripts/install_rclone_mega.sh
 
       - name: Verify critical scripts exist
         run: |
           test -f reddit_stash.py
           test -f storage_utils.py
           test -f utils/storage/mega_provider.py
-
+          test -f scripts/install_rclone_mega.sh
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -73,14 +67,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
       - name: Verify ffmpeg
         run: ffmpeg -version
 
       - name: Install S3 dependencies
         if: steps.storage.outputs.provider == 's3'
         run: pip install -r requirements-s3.txt
-
       - name: Download from storage
         id: download
         timeout-minutes: 180
@@ -102,7 +94,6 @@ jobs:
           AWS_S3_BUCKET: ${{ secrets.AWS_S3_BUCKET }}
           S3_STORAGE_CLASS: ${{ secrets.S3_STORAGE_CLASS }}
         run: python storage_utils.py --download
-
       - name: Run Reddit Stash Script
         id: scrape
         timeout-minutes: 90
@@ -125,11 +116,9 @@ jobs:
           AWS_S3_BUCKET: ${{ secrets.AWS_S3_BUCKET }}
           S3_STORAGE_CLASS: ${{ secrets.S3_STORAGE_CLASS }}
         run: python reddit_stash.py
-
       - name: Upload to storage
-        # Upload after a completed scrape attempt (success or failure) so
-        # partial successful saves are preserved, but do not upload if the
-        # scraper was skipped or cancelled before it could run.
+        # Preserve partial saves if scraping fails, but never upload after a
+        # failed download or when scraping was skipped/cancelled.
         if: ${{ always() && steps.download.outcome == 'success' && (steps.scrape.outcome == 'success' || steps.scrape.outcome == 'failure') }}
         timeout-minutes: 50
         env:
