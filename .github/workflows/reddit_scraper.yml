@@ -20,7 +20,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Install ffmpeg
         run: |
           sudo apt-get update
@@ -53,7 +53,7 @@ jobs:
           test -f utils/storage/mega_provider.py
           test -f scripts/install_rclone_mega.sh
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
