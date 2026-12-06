@@ -20,6 +20,12 @@ on:
         required: false
         type: boolean
         default: false
+concurrency:
+  # One group for every workflow that can write to the archive, so two runs
+  # (e.g. both MEGA-capable workflows on the same cron) never sync at once.
+  group: reddit-stash-storage
+  cancel-in-progress: false
+
 jobs:
   quarantine:
     runs-on: ubuntu-latest
@@ -45,17 +51,21 @@ jobs:
             echo "::error::MEGA_EMAIL / MEGA_PASSWORD secrets are not set."
             exit 1
           fi
-          args=(config create mega mega user "$MEGA_EMAIL" pass "$MEGA_PASSWORD" --non-interactive)
+          args=(config create mega mega user "$MEGA_EMAIL" pass "$MEGA_PASSWORD")
           if [ -n "${MEGA_2FA:-}" ]; then
             args+=(2fa "$MEGA_2FA")
           fi
-          rclone "${args[@]}"
+          # --obscure: rclone must not guess whether a long password is already obscured
+          rclone "${args[@]}" --obscure --non-interactive
       # This workflow lists remote metadata and downloads only candidate
       # duplicates for hash verification; it does not copy the whole archive.
       - name: Find & quarantine duplicates directly on Mega
+        env:
+          # Passed through the environment, never pasted into the shell script.
+          REMOTE_DIRECTORY: ${{ inputs.remote_directory }}
         run: |
           set -euo pipefail
-          python mega_dedupe_remote.py "mega:${{ inputs.remote_directory }}" \
+          python mega_dedupe_remote.py "mega:${REMOTE_DIRECTORY}" \
             --manifest quarantine_manifest.txt \
             ${{ inputs.skip_verify && '--skip-verify' || '' }} \
             ${{ inputs.apply && '--apply' || '' }}

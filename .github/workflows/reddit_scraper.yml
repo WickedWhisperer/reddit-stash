@@ -10,7 +10,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # One group for every workflow that can write to the archive, so two runs
+  # (e.g. both MEGA-capable workflows on the same cron) never sync at once.
+  group: reddit-stash-storage
   cancel-in-progress: false
 
 jobs:
