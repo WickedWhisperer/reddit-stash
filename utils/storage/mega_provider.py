@@ -176,12 +176,28 @@ class MegaStorageProvider(StorageProviderProtocol):
         files = payload.get("files", {}) if isinstance(payload, dict) else {}
         return files if isinstance(files, dict) else {}
 
-    def _write_manifest(self, local_directory: str) -> str:
+    def _write_manifest(
+        self,
+        local_directory: str,
+        base: Optional[Dict[str, dict]] = None,
+        existing_rels: Optional[set] = None,
+    ) -> str:
+        """Write a manifest of the local tree, merged over ``base``.
+
+        In LOG mode the local tree holds only newly scraped files. Building the
+        manifest from it alone would drop every older entry, so entries from the
+        previous remote manifest are kept when the file still exists remotely
+        (``existing_rels``); local entries always win.
+        """
         payload = {
             "version": 1,
             "algorithm": "blake3-or-sha256",
             "files": {},
         }
+        if base:
+            for rel, entry in base.items():
+                if isinstance(entry, dict) and (existing_rels is None or rel in existing_rels):
+                    payload["files"][rel] = entry
         root = Path(local_directory)
         for path in sorted(root.rglob("*")):
             if not path.is_file() or path.name.startswith("."):
@@ -209,10 +225,13 @@ class MegaStorageProvider(StorageProviderProtocol):
     # ------------------------------------------------------------------
     # Remote listing / duplicate-safe replacement
     # ------------------------------------------------------------------
-    def list_files(self, remote_directory: str) -> List[StorageFileInfo]:
-        """List files; return [] only for a confirmed missing remote directory."""
+    def _lsjson_entries(self, remote_directory: str, *, recursive: bool) -> List[dict]:
+        """Raw rclone lsjson entries; [] only for a confirmed missing directory."""
         remote_spec = self._remote_prefix(remote_directory)
-        proc = self._run(["lsjson", remote_spec, "--recursive"], timeout=LIST_TIMEOUT)
+        args = ["lsjson", remote_spec]
+        if recursive:
+            args.append("--recursive")
+        proc = self._run(args, timeout=LIST_TIMEOUT)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             lowered = detail.lower()
@@ -234,6 +253,14 @@ class MegaStorageProvider(StorageProviderProtocol):
             raise RuntimeError(
                 f"rclone lsjson returned {type(entries).__name__}, expected a JSON list"
             )
+        return entries
+
+    def list_files(self, remote_directory: str, recursive: bool = True) -> List[StorageFileInfo]:
+        """List files; return [] only for a confirmed missing remote directory.
+
+        ``recursive=False`` lists a single directory level (cheap on a large archive).
+        """
+        entries = self._lsjson_entries(remote_directory, recursive=recursive)
 
         prefix = self._norm_rel(remote_directory)
         files: List[StorageFileInfo] = []
@@ -263,8 +290,10 @@ class MegaStorageProvider(StorageProviderProtocol):
         prefix = self._norm_rel(remote_directory)
         target = self._norm_rel(relative_path)
         expected = f"{prefix}/{target}" if prefix else target
+        # Only the parent directory is listed, never the whole archive.
+        parent = self._norm_rel(os.path.dirname(expected))
         return [
-            item for item in self.list_files(remote_directory)
+            item for item in self.list_files(parent, recursive=False)
             if self._norm_rel(item.remote_path) == expected
         ]
 
@@ -363,7 +392,7 @@ class MegaStorageProvider(StorageProviderProtocol):
         normalized = self._norm_rel(remote_path)
         parent = os.path.dirname(normalized)
         basename = os.path.basename(normalized)
-        for item in self.list_files(parent):
+        for item in self.list_files(parent, recursive=False):
             if self._norm_rel(item.remote_path) == normalized:
                 return item
         return None
@@ -414,7 +443,27 @@ class MegaStorageProvider(StorageProviderProtocol):
                 elapsed_seconds=time.time() - start,
                 errors=[proc.stderr.strip() or proc.stdout.strip() or "MEGA log download failed"],
             )
-        print("No existing log file in MEGA — starting fresh.")
+        # No log found. That is only a fresh start if the archive itself is empty;
+        # otherwise starting fresh would re-scrape everything and then replace the
+        # remote log with a near-empty one.
+        top_level = self._lsjson_entries(remote_directory, recursive=False)
+        ignorable = {self.MANIFEST_NAME, self.STAGING_DIR, self.CANONICAL_LOG_NAME, self.LEGACY_LOG_NAME}
+        existing = [
+            str(e.get("Name") or e.get("Path") or "") for e in top_level
+            if isinstance(e, dict) and str(e.get("Name") or e.get("Path") or "") not in ignorable
+        ]
+        if existing:
+            return SyncResult(
+                failed=1,
+                elapsed_seconds=time.time() - start,
+                errors=[
+                    f"MEGA archive at {self._remote_prefix(remote_directory)} has content "
+                    f"({', '.join(sorted(existing)[:5])}...) but no file_log.json. Refusing to start "
+                    "fresh because the next upload would replace the remote log. Restore the log "
+                    "or rebuild it explicitly (rebuild_file_log.py) before running again."
+                ],
+            )
+        print("MEGA archive is empty — starting fresh.")
         return SyncResult(elapsed_seconds=time.time() - start)
 
     def _download_gdpr_data(self, remote_directory: str, local_directory: str) -> SyncResult:
@@ -510,7 +559,11 @@ class MegaStorageProvider(StorageProviderProtocol):
                     break
 
             if not errors:
-                manifest_path = self._write_manifest(local_directory)
+                existing_rels = set()
+                for remote_key in remote_by_path:
+                    key = remote_key[len(remote_prefix) + 1:] if remote_prefix and remote_key.startswith(remote_prefix + "/") else remote_key
+                    existing_rels.add(key)
+                manifest_path = self._write_manifest(local_directory, base=manifest, existing_rels=existing_rels)
                 try:
                     manifest_existing = len(remote_by_path.get(
                         f"{remote_prefix}/{self.MANIFEST_NAME}" if remote_prefix else self.MANIFEST_NAME, []
