@@ -143,8 +143,11 @@ def _commit_log(provider, pending_path: str | None, remote_dir: str) -> object:
     if not pending_path:
         from utils.storage.base import SyncResult
         return SyncResult()
+    from utils.storage.base import SyncResult
     remote_log = f"{remote_dir.rstrip('/')}/{LOG_NAME}" if remote_dir else LOG_NAME
-    return provider.upload_file(pending_path, remote_log)
+    info = provider.upload_file(pending_path, remote_log)
+    # upload_file returns file info, not a SyncResult; count the log in the summary.
+    return SyncResult(uploaded=1, bytes_transferred=int(getattr(info, "size_bytes", 0) or 0))
 
 
 def _restore_pending_log(local_dir: str, pending_path: str | None) -> None:
@@ -208,11 +211,12 @@ def cmd_upload(_: argparse.Namespace) -> int:
 
             log_result = _commit_log(provider, pending_log, remote_dir)
             result = _merge_results(result, log_result)
-            pending_log = None
         except Exception as exc:
             print(f"Storage upload failed before commit: {exc}")
             return 1
         finally:
+            # Always put the local log back, on success too. Otherwise the next
+            # local/Docker run (no download first) starts without file_log.json.
             if pending_log:
                 _restore_pending_log(local_dir, pending_log)
 

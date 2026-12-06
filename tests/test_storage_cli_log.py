@@ -1,0 +1,82 @@
+"""storage_utils --upload: the log is counted and always put back locally."""
+import os
+
+import pytest
+
+import storage_utils
+from utils.storage.base import StorageFileInfo, SyncResult
+
+
+class FakeProvider:
+    def __init__(self, result=None, log_error=None):
+        self.result = result or SyncResult(uploaded=2, bytes_transferred=10)
+        self.log_error = log_error
+        self.log_uploads = []
+
+    def get_provider_name(self):
+        return "Dropbox"
+
+    def upload_directory(self, local, remote, check_type="DIR"):
+        # The log must already be out of the tree while directories are scanned.
+        assert not os.path.exists(os.path.join(local, "file_log.json"))
+        return self.result
+
+    def upload_file(self, local_path, remote_path):
+        if self.log_error:
+            raise self.log_error
+        self.log_uploads.append(remote_path)
+        return StorageFileInfo(remote_path=remote_path, content_hash="h", size_bytes=7)
+
+
+@pytest.fixture
+def setup(monkeypatch, tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "file_log.json").write_text("{}")
+    config = type("C", (), {"provider": type("P", (), {"value": "dropbox"})()})()
+    seen = {}
+    monkeypatch.setattr(storage_utils, "load_storage_config", lambda: config)
+    monkeypatch.setattr(storage_utils, "_connect", lambda p: None)
+    monkeypatch.setattr(storage_utils, "_load_local_dir", lambda **kw: str(archive))
+    monkeypatch.setattr(storage_utils, "_load_check_type", lambda: "LOG")
+    monkeypatch.setattr(storage_utils, "_remote_root_for", lambda name: "/reddit")
+    monkeypatch.setattr(storage_utils, "_summary", lambda r: seen.setdefault("result", r) and "ok")
+
+    def use(provider):
+        monkeypatch.setattr(storage_utils, "get_storage_provider", lambda c: provider)
+
+    return archive, tmp_path, use, seen
+
+
+def _strays(tmp_path):
+    return [p for p in tmp_path.iterdir() if "pending" in p.name]
+
+
+def test_success_counts_the_log_and_restores_it_locally(setup):
+    archive, tmp_path, use, seen = setup
+    provider = FakeProvider()
+    use(provider)
+    assert storage_utils.cmd_upload(None) == 0
+    assert provider.log_uploads == ["/reddit/file_log.json"]
+    assert seen["result"].uploaded == 3  # 2 files + the log
+    assert seen["result"].bytes_transferred == 17
+    assert (archive / "file_log.json").read_text() == "{}"
+    assert _strays(tmp_path) == []
+
+
+def test_log_upload_failure_returns_1_and_restores_log(setup):
+    archive, tmp_path, use, _ = setup
+    use(FakeProvider(log_error=RuntimeError("boom")))
+    assert storage_utils.cmd_upload(None) == 1
+    assert (archive / "file_log.json").exists()
+    assert _strays(tmp_path) == []
+
+
+def test_file_errors_skip_the_log_upload_and_return_1(setup):
+    archive, tmp_path, use, _ = setup
+    provider = FakeProvider(result=SyncResult(failed=1, errors=["x: failed"]))
+    use(provider)
+    assert storage_utils.cmd_upload(None) == 1
+    assert provider.log_uploads == []  # remote log is only replaced after a clean upload
+    assert (archive / "file_log.json").exists()
+    assert _strays(tmp_path) == []
