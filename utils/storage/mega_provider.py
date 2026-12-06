@@ -25,8 +25,21 @@ from utils.storage.content_hash import compute_file_hash
 from .base import StorageFileInfo, StorageProviderProtocol, SyncResult
 
 
+DEFAULT_TIMEOUT = 300       # seconds, small metadata commands (listremotes, mkdir, deletefile)
+LIST_TIMEOUT = 1800         # seconds, recursive lsjson of a large archive
+TRANSFER_TIMEOUT = 3600     # seconds, a single file or one restore batch
+
+
+class RcloneTimeout(RuntimeError):
+    """An rclone process exceeded its time limit and was killed."""
+
+
 class MegaStorageProvider(StorageProviderProtocol):
     """MEGA implementation backed by rclone with archive-safe replacement."""
+
+    # Files restored per rclone process. Each rclone process logs in to MEGA once,
+    # so batching turns thousands of logins into a handful.
+    RESTORE_BATCH_SIZE = 1000
 
     LEGACY_LOG_NAME = "log.json"
     CANONICAL_LOG_NAME = "file_log.json"
@@ -62,16 +75,47 @@ class MegaStorageProvider(StorageProviderProtocol):
     def _norm_rel(path: str) -> str:
         return str(path).replace(os.sep, "/").strip("/")
 
-    def _run(self, args: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        args: list[str],
+        *,
+        check: bool = False,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run rclone with captured output and a hard time limit.
+
+        A stalled rclone process must fail the step loudly instead of hanging
+        until GitHub cancels the whole job with no output.
+        """
         self._require_rclone()
-        proc = subprocess.run(
-            ["rclone", *args],
-            text=True,
-            capture_output=True,
-        )
+        try:
+            proc = subprocess.run(
+                ["rclone", *args],
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RcloneTimeout(
+                f"rclone {args[0] if args else ''} timed out after {int(timeout)}s"
+            ) from exc
         if check and proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "rclone command failed")
         return proc
+
+    def _run_streaming(self, args: list[str], *, timeout: float) -> int:
+        """Run rclone with its output going straight to the console (live logs).
+
+        Used for long transfers so progress is visible in GitHub Actions while
+        the command runs. Returns the exit code; raises RcloneTimeout on timeout.
+        """
+        self._require_rclone()
+        try:
+            return subprocess.run(["rclone", *args], text=True, timeout=timeout).returncode
+        except subprocess.TimeoutExpired as exc:
+            raise RcloneTimeout(
+                f"rclone {args[0] if args else ''} timed out after {int(timeout)}s"
+            ) from exc
 
     def _ensure_remote_configured(self) -> None:
         result = self._run(["listremotes"])
@@ -102,6 +146,9 @@ class MegaStorageProvider(StorageProviderProtocol):
         self._run(args, check=True)
 
     def connect(self) -> None:
+        # Check/create the rclone remote once per run, not once per file.
+        if self._connected:
+            return
         self._ensure_remote_configured()
         self._connected = True
 
@@ -165,7 +212,7 @@ class MegaStorageProvider(StorageProviderProtocol):
     def list_files(self, remote_directory: str) -> List[StorageFileInfo]:
         """List files; return [] only for a confirmed missing remote directory."""
         remote_spec = self._remote_prefix(remote_directory)
-        proc = self._run(["lsjson", remote_spec, "--recursive"])
+        proc = self._run(["lsjson", remote_spec, "--recursive"], timeout=LIST_TIMEOUT)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             lowered = detail.lower()
@@ -272,7 +319,7 @@ class MegaStorageProvider(StorageProviderProtocol):
         final_target = self._remote_join(root, rel)
         size = os.path.getsize(local_path)
 
-        proc = self._run(["copyto", local_path, stage_target, "--progress"])
+        proc = self._run(["copyto", local_path, stage_target, "--progress"], timeout=TRANSFER_TIMEOUT)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"MEGA staging upload failed: {rel}")
 
@@ -306,7 +353,7 @@ class MegaStorageProvider(StorageProviderProtocol):
         self.connect()
         source = self._remote_join("", self._norm_rel(remote_path))
         os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
-        proc = self._run(["copyto", source, local_path, "--progress"])
+        proc = self._run(["copyto", source, local_path, "--progress"], timeout=TRANSFER_TIMEOUT)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "MEGA download failed")
         size = os.path.getsize(local_path)
@@ -520,6 +567,87 @@ class MegaStorageProvider(StorageProviderProtocol):
         print(f"MEGA upload: {result.summary()}")
         return result
 
+    def _restore_files(
+        self,
+        remote_directory: str,
+        local_directory: str,
+        items: List[tuple[str, str, int]],
+    ) -> tuple[int, int, int, List[str]]:
+        """Restore (relative_path, local_path, expected_size) items in batches.
+
+        One rclone process (one MEGA login) handles up to RESTORE_BATCH_SIZE
+        files. Success is judged per file from what is on disk (exists and has
+        the size MEGA listed), not from rclone's exit code alone.
+        Returns (downloaded, failed, bytes_transferred, errors).
+        """
+        downloaded = failed = bytes_transferred = 0
+        errors: List[str] = []
+        total = len(items)
+        if not total:
+            return downloaded, failed, bytes_transferred, errors
+
+        source = self._remote_prefix(remote_directory)
+        batch_size = max(1, int(self.RESTORE_BATCH_SIZE))
+        batch_count = (total + batch_size - 1) // batch_size
+
+        for batch_index in range(batch_count):
+            batch = items[batch_index * batch_size:(batch_index + 1) * batch_size]
+            print(
+                f"MEGA download: batch {batch_index + 1}/{batch_count} "
+                f"({len(batch)} file(s); {downloaded} of {total} restored so far)",
+                flush=True,
+            )
+            timed_out = False
+            with tempfile.TemporaryDirectory(prefix="reddit-stash-mega-files-") as tmp:
+                list_path = os.path.join(tmp, "files.txt")
+                with open(list_path, "w", encoding="utf-8", newline="\n") as fh:
+                    for rel, _, _ in batch:
+                        fh.write(rel + "\n")
+                try:
+                    code = self._run_streaming(
+                        [
+                            "copy", source, local_directory,
+                            # Raw list: no '#'/';' comment handling or whitespace stripping.
+                            "--files-from-raw", list_path,
+                            # We already decided these need restoring; MEGA has no
+                            # usable mod-time/hash, so do not let rclone skip by size.
+                            "--ignore-times",
+                            "--transfers", "4", "--checkers", "8",
+                            "-v", "--stats", "30s", "--stats-one-line",
+                        ],
+                        timeout=TRANSFER_TIMEOUT,
+                    )
+                    if code != 0:
+                        errors.append(f"rclone copy exited with code {code} (batch {batch_index + 1}/{batch_count})")
+                except RcloneTimeout as exc:
+                    timed_out = True
+                    errors.append(f"{exc} (batch {batch_index + 1}/{batch_count})")
+
+            for rel, local_path, expected_size in batch:
+                try:
+                    actual = os.path.getsize(local_path) if os.path.isfile(local_path) else None
+                except OSError:
+                    actual = None
+                if actual is not None and (expected_size <= 0 or actual == expected_size):
+                    downloaded += 1
+                    bytes_transferred += actual
+                else:
+                    failed += 1
+                    if len(errors) < 50:
+                        detail = "missing" if actual is None else f"size {actual} != expected {expected_size}"
+                        errors.append(f"{rel}: not restored ({detail})")
+
+            if timed_out:
+                remaining = sum(len(items[i * batch_size:(i + 1) * batch_size]) for i in range(batch_index + 1, batch_count))
+                if remaining:
+                    failed += remaining
+                    errors.append(
+                        f"Aborted after timeout; {remaining} file(s) in later batches were not attempted."
+                    )
+                break
+
+        return downloaded, failed, bytes_transferred, errors
+
     def download_directory(self, remote_directory: str, local_directory: str, check_type: str = "DIR") -> SyncResult:
         self.connect()
         start = time.time()
@@ -534,6 +662,7 @@ class MegaStorageProvider(StorageProviderProtocol):
         downloaded = skipped = failed = 0
         bytes_transferred = 0
         prefix = self._norm_rel(remote_directory)
+        to_restore: List[tuple[str, str, int]] = []
 
         try:
             manifest = self._load_remote_manifest(remote_directory)
@@ -569,14 +698,20 @@ class MegaStorageProvider(StorageProviderProtocol):
                             continue
                     except OSError:
                         pass
-                try:
-                    os.makedirs(os.path.dirname(local_path), exist_ok=True)
-                    self.download_file(info.remote_path, local_path)
-                    downloaded += 1
-                    bytes_transferred += os.path.getsize(local_path)
-                except Exception as exc:
-                    failed += 1
-                    errors.append(f"{info.remote_path}: {exc}")
+                to_restore.append((rel, local_path, int(info.size_bytes or 0)))
+
+            print(
+                f"MEGA download: {len(remote_entries)} remote file(s), "
+                f"{skipped} already up to date, {len(to_restore)} to restore.",
+                flush=True,
+            )
+            dl, fl, nbytes, restore_errors = self._restore_files(
+                remote_directory, local_directory, to_restore
+            )
+            downloaded += dl
+            failed += fl
+            bytes_transferred += nbytes
+            errors.extend(restore_errors)
 
             # Commit local log last, so a failed restore never makes the local archive look complete.
             if not errors:

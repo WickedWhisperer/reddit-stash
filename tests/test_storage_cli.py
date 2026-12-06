@@ -60,7 +60,7 @@ def test_download_uses_provider(monkeypatch):
     dummy = DummyProvider(name="Mega")
     monkeypatch.setattr(storage_utils, "load_storage_config", lambda: DummyConfig(provider_value="mega"))
     monkeypatch.setattr(storage_utils, "get_storage_provider", lambda cfg: dummy)
-    monkeypatch.setattr(storage_utils, "_load_local_dir", lambda: "reddit")
+    monkeypatch.setattr(storage_utils, "_load_local_dir", lambda **kwargs: "reddit")
     monkeypatch.setattr(storage_utils, "_load_check_type", lambda: "DIR")
     monkeypatch.setattr(storage_utils, "_remote_root_for", lambda provider_name: "/reddit")
 
@@ -74,7 +74,7 @@ def test_upload_uses_provider(monkeypatch):
     dummy = DummyProvider(name="Mega")
     monkeypatch.setattr(storage_utils, "load_storage_config", lambda: DummyConfig(provider_value="mega"))
     monkeypatch.setattr(storage_utils, "get_storage_provider", lambda cfg: dummy)
-    monkeypatch.setattr(storage_utils, "_load_local_dir", lambda: "reddit")
+    monkeypatch.setattr(storage_utils, "_load_local_dir", lambda **kwargs: "reddit")
     monkeypatch.setattr(storage_utils, "_load_check_type", lambda: "DIR")
     monkeypatch.setattr(storage_utils, "_remote_root_for", lambda provider_name: "/reddit")
 
