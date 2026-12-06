@@ -17,18 +17,26 @@ from utils.storage import mega_provider
 from utils.storage.mega_provider import MegaStorageProvider, RcloneTimeout
 
 
-def _listing(files):
-    return json.dumps([
+def _listing(files, args=None):
+    entries = [
         {"Path": rel, "Name": os.path.basename(rel), "Size": len(data), "IsDir": False}
         for rel, data in files.items()
-    ])
+    ]
+    if args is not None and "--recursive" not in args:
+        # Non-recursive listing: top-level files plus directories only.
+        top = [e for e in entries if "/" not in e["Path"]]
+        dirs = sorted({e["Path"].split("/")[0] for e in entries if "/" in e["Path"]})
+        entries = top + [{"Path": d, "Name": d, "Size": -1, "IsDir": True} for d in dirs]
+    return json.dumps(entries)
 
 
 class FakeRclone:
     """Stands in for MegaStorageProvider._run / _run_streaming."""
 
-    def __init__(self, files, fail_rels=(), corrupt_rels=(), exit_code=0, timeout_on_batch=None):
-        self.files = files
+    def __init__(self, files, fail_rels=(), corrupt_rels=(), exit_code=0, timeout_on_batch=None, with_log=True):
+        self.files = dict(files)
+        if with_log:
+            self.files["file_log.json"] = b"{}"
         self.fail_rels = set(fail_rels)
         self.corrupt_rels = set(corrupt_rels)
         self.exit_code = exit_code
@@ -39,9 +47,15 @@ class FakeRclone:
     def run(self, args, *, check=False, timeout=0):
         self.run_calls.append(args)
         if args[0] == "lsjson":
-            return subprocess.CompletedProcess(args, 0, _listing(self.files), "")
-        if args[0] == "copyto":  # manifest download: not present
-            return subprocess.CompletedProcess(args, 1, "", "object not found")
+            return subprocess.CompletedProcess(args, 0, _listing(self.files, args), "")
+        if args[0] == "copyto":
+            src, dst = args[1], args[2]
+            name = src.rsplit("/", 1)[-1]
+            if name == "file_log.json" and "file_log.json" in self.files:
+                with open(dst, "wb") as fh:
+                    fh.write(self.files["file_log.json"])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 1, "", "object not found")  # manifest etc.
         raise AssertionError(f"unexpected rclone call: {args}")
 
     def stream(self, args, *, timeout):
@@ -84,7 +98,7 @@ def test_rclone_process_count_does_not_grow_with_file_count(monkeypatch, tmp_pat
         provider = _provider(monkeypatch, fake)
         local = tmp_path / f"n{n}"
         result = provider.download_directory("/reddit", str(local), "DIR")
-        assert result.downloaded == n and result.failed == 0
+        assert result.downloaded == n + 1 and result.failed == 0  # files + file_log.json
         assert len(fake.stream_calls) == 1  # one restore process for all files
         counts[n] = len(fake.run_calls) + len(fake.stream_calls)
     assert counts[5] == counts[200]  # listing/manifest/log calls are fixed, not per file
@@ -96,7 +110,7 @@ def test_download_splits_into_batches(monkeypatch, tmp_path):
     fake = FakeRclone(_files(25))
     provider = _provider(monkeypatch, fake)
     result = provider.download_directory("/reddit", str(tmp_path), "DIR")
-    assert result.downloaded == 25 and result.failed == 0
+    assert result.downloaded == 26 and result.failed == 0  # 25 files + file_log.json
     assert len(fake.stream_calls) == 3
 
 
@@ -220,6 +234,7 @@ def test_real_rclone_restores_nested_files_with_special_names(local_remote, tmp_
         dest = local_remote / "reddit" / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
+    (local_remote / "reddit" / "file_log.json").write_bytes(b"{}")
     (local_remote / "reddit" / ".reddit-stash-staging").mkdir()
     (local_remote / "reddit" / ".reddit-stash-staging" / "leftover.md").write_bytes(b"x")
 
@@ -241,6 +256,7 @@ def test_real_rclone_overwrites_same_size_stale_local_file(local_remote, tmp_pat
     remote_file = local_remote / "reddit" / "a" / "POST_1.md"
     remote_file.parent.mkdir(parents=True)
     remote_file.write_bytes(b"NEW-CONTENT")
+    (local_remote / "reddit" / "file_log.json").write_bytes(b"{}")
     provider = MegaStorageProvider(mega_remote="stashtest")
     provider._connected = True
     provider._remote_prefix = lambda d="": f"stashtest:{local_remote}/{(d or '').strip('/')}".rstrip("/")
@@ -251,3 +267,89 @@ def test_real_rclone_overwrites_same_size_stale_local_file(local_remote, tmp_pat
     result = provider.download_directory("reddit", str(local_dir), "DIR")
     assert result.failed == 0, result.errors
     assert (local_dir / "a" / "POST_1.md").read_bytes() == b"NEW-CONTENT"
+
+
+# --- LOG mode and missing-log safety ---------------------------------------------
+
+
+def test_log_mode_download_never_lists_or_restores_the_archive(monkeypatch, tmp_path):
+    fake = FakeRclone(_files(500))
+    provider = _provider(monkeypatch, fake)
+    result = provider.download_directory("/reddit", str(tmp_path), "LOG")
+    assert result.failed == 0 and result.downloaded == 1
+    assert fake.stream_calls == []
+    assert not any(c[0] == "lsjson" and "--recursive" in c for c in fake.run_calls)
+    assert sorted(os.listdir(tmp_path)) == ["file_log.json"]
+
+
+def test_empty_remote_without_log_is_a_fresh_start(monkeypatch, tmp_path):
+    fake = FakeRclone({}, with_log=False)
+    provider = _provider(monkeypatch, fake)
+    result = provider.download_directory("/reddit", str(tmp_path), "LOG")
+    assert result.failed == 0 and not result.errors
+
+
+def test_archive_without_log_refuses_to_start_fresh(monkeypatch, tmp_path):
+    fake = FakeRclone(_files(5), with_log=False)
+    provider = _provider(monkeypatch, fake)
+    result = provider.download_directory("/reddit", str(tmp_path), "LOG")
+    assert result.failed == 1
+    assert "no file_log.json" in result.errors[0]
+    assert not (tmp_path / "file_log.json").exists()
+
+
+def test_login_failure_is_not_mistaken_for_a_missing_log(monkeypatch, tmp_path):
+    class LoginFails(FakeRclone):
+        def run(self, args, *, check=False, timeout=0):
+            self.run_calls.append(args)
+            return subprocess.CompletedProcess(
+                args, 1, "", "Failed to create file system: couldn't login: Object (typically, node or user) not found"
+            )
+
+    fake = LoginFails(_files(3))
+    provider = _provider(monkeypatch, fake)
+    with pytest.raises(RuntimeError):
+        provider.download_directory("/reddit", str(tmp_path), "LOG")
+
+
+@needs_rclone
+def test_real_rclone_upload_in_log_mode_keeps_older_manifest_entries(local_remote, tmp_path):
+    root = local_remote / "reddit"
+    (root / "r_a").mkdir(parents=True)
+    (root / "r_a" / "POST_old.md").write_bytes(b"old")
+    (root / "file_log.json").write_bytes(b'{"old": 1}')
+    (root / "media_manifest.json").write_text(json.dumps({
+        "version": 1,
+        "files": {
+            "r_a/POST_old.md": {"hash": "h-old", "size": 3},
+            "r_a/POST_gone.md": {"hash": "h-gone", "size": 9},  # no longer on remote
+        },
+    }))
+
+    provider = MegaStorageProvider(mega_remote="stashtest")
+    provider._connected = True
+    provider._remote_prefix = lambda d="": f"stashtest:{local_remote}/{(d or '').strip('/')}".rstrip("/")
+    local = tmp_path / "local"
+    (local / "r_a").mkdir(parents=True)
+    (local / "r_a" / "POST_new.md").write_bytes(b"brand new")
+    (local / "file_log.json").write_bytes(b'{"old": 1, "new": 1}')
+
+    result = provider.upload_directory(str(local), "reddit", "LOG")
+    assert result.failed == 0, result.errors
+
+    assert (root / "r_a" / "POST_old.md").read_bytes() == b"old"  # untouched
+    assert (root / "r_a" / "POST_new.md").read_bytes() == b"brand new"
+    assert json.loads((root / "file_log.json").read_text()) == {"old": 1, "new": 1}
+    files = json.loads((root / "media_manifest.json").read_text())["files"]
+    assert files["r_a/POST_old.md"] == {"hash": "h-old", "size": 3}  # kept from old manifest
+    assert "r_a/POST_new.md" in files                                # added from local
+    assert "r_a/POST_gone.md" not in files                           # dropped: not on remote
+
+
+def test_exact_path_lookup_lists_only_the_parent_directory(monkeypatch):
+    fake = FakeRclone(_files(300))
+    provider = _provider(monkeypatch, fake)
+    matches = provider._remote_matches("reddit", "file_log.json")
+    assert len(matches) == 1
+    lsjson_calls = [c for c in fake.run_calls if c[0] == "lsjson"]
+    assert lsjson_calls and all("--recursive" not in c for c in lsjson_calls)
