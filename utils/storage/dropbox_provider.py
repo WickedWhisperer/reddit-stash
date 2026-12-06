@@ -110,7 +110,7 @@ def list_files_with_hashes(dbx, dropbox_folder_path: str) -> List[StorageFileInf
                 if isinstance(entry, _FileMetadata):
                     result_list.append(
                         StorageFileInfo(
-                            remote_path=entry.path_lower,
+                            remote_path=entry.path_display,
                             content_hash=entry.content_hash,
                             size_bytes=entry.size,
                         )
@@ -327,7 +327,7 @@ class DropboxStorageProvider:
             metadata = self._dbx.files_get_metadata(remote_path)
             if isinstance(metadata, _FileMetadata):
                 return StorageFileInfo(
-                    remote_path=metadata.path_lower,
+                    remote_path=metadata.path_display,
                     content_hash=metadata.content_hash,
                     size_bytes=metadata.size,
                 )
