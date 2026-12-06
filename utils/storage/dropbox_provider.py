@@ -183,6 +183,20 @@ def _download_with_retry(dbx, remote_path: str, local_path: str, retries: int = 
     raise last_error if last_error else RuntimeError(f"Dropbox download failed: {remote_path}")
 
 
+def _top_level_names(dbx, remote_directory: str) -> List[str]:
+    """Names directly inside a Dropbox folder; [] only if the folder does not exist."""
+    try:
+        result = dbx.files_list_folder(remote_directory, recursive=False)
+    except _ApiError as exc:
+        try:
+            if exc.error.is_path() and exc.error.get_path().is_not_found():
+                return []
+        except Exception:
+            pass
+        raise RuntimeError(f"Dropbox folder lookup failed for {remote_directory}: {exc}") from exc
+    return [entry.name for entry in result.entries]
+
+
 def _download_directory_tree(dbx, remote_directory: str, local_directory: str) -> SyncResult:
     start = time.time()
     remote_files = sorted(
@@ -377,11 +391,12 @@ class DropboxStorageProvider:
                 _sanitize_filename(part) for part in rel.split("/")
             )
 
-            if remote.lower() in remote_hashes:
-                if _dropbox_content_hash(path) == remote_hashes[remote.lower()]:
-                    return ("skip", 0, None)
-
             try:
+                # Hashing is inside the try so one unreadable file is reported as
+                # that file's failure instead of aborting the whole upload report.
+                if remote.lower() in remote_hashes:
+                    if _dropbox_content_hash(path) == remote_hashes[remote.lower()]:
+                        return ("skip", 0, None)
                 size = self._raw_upload(path, remote)
                 return ("upload", size, None)
             except Exception as exc:
@@ -434,7 +449,22 @@ class DropboxStorageProvider:
             except _ApiError as exc:
                 try:
                     if exc.error.is_path() and exc.error.get_path().is_not_found():
-                        print("No existing log file in Dropbox — starting fresh.")
+                        existing = _top_level_names(self._dbx, remote_directory)
+                        if existing:
+                            # Starting fresh here would re-scrape everything and then
+                            # replace the remote log with a near-empty one.
+                            return SyncResult(
+                                failed=1,
+                                elapsed_seconds=time.time() - start,
+                                errors=[
+                                    f"Dropbox folder {remote_directory} has content "
+                                    f"({', '.join(sorted(existing)[:5])}) but no file_log.json. "
+                                    "Refusing to start fresh because the next upload would replace "
+                                    "the remote log. Restore the log or rebuild it explicitly "
+                                    "(rebuild_file_log.py) before running again."
+                                ],
+                            )
+                        print("Dropbox folder is empty or new — starting fresh.")
                         return SyncResult(elapsed_seconds=time.time() - start)
                 except Exception:
                     pass
