@@ -4,8 +4,8 @@ import configparser
 import logging
 import os
 import threading
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional
 
 from .config_paths import get_settings_file_path
 
@@ -45,6 +45,11 @@ class MediaConfig:
     max_daily_storage_mb_value: int = 1024
     thumbnail_size_value: int = 800
     create_thumbnails: bool = True
+    recovery: Dict[str, Any] = field(default_factory=dict)
+
+    def get_recovery_config(self) -> Dict[str, Any]:
+        """Settings from the [Recovery] section (empty dict means provider defaults)."""
+        return dict(self.recovery)
 
     def is_media_enabled(self) -> bool:
         return self.enabled
@@ -118,7 +123,32 @@ class FeatureFlags:
             except (TypeError, ValueError):
                 return default
 
+        recovery_section = self._config["Recovery"] if self._config.has_section("Recovery") else {}
+
+        def rec_bool(key: str, default: bool) -> bool:
+            return str(recovery_section.get(key, default)).strip().lower() in {"1", "true", "yes", "on"}
+
+        def rec_int(key: str, default: int) -> int:
+            try:
+                return int(recovery_section.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        recovery = {
+            "use_wayback_machine": rec_bool("use_wayback_machine", True),
+            "use_pushshift_api": rec_bool("use_pushshift_api", True),
+            "use_reddit_previews": rec_bool("use_reddit_previews", True),
+            "use_reveddit_api": rec_bool("use_reveddit_api", True),
+            "timeout_seconds": rec_int("timeout_seconds", 10),
+            "cache_duration_hours": rec_int("cache_duration_hours", 24),
+            "max_cache_entries": rec_int("max_cache_entries", 10000),
+            "max_cache_size_mb": rec_int("max_cache_size_mb", 100),
+            "cleanup_interval_minutes": rec_int("cleanup_interval_minutes", 60),
+            "enable_background_cleanup": rec_bool("enable_background_cleanup", True),
+        }
+
         return MediaConfig(
+            recovery=recovery,
             enabled=get_bool("download_enabled", True),
             images=get_bool("download_images", True),
             gifs=get_bool("download_gifs", False),

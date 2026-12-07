@@ -8,6 +8,7 @@ This module implements 2024-2025 best practices for SQLite threading safety:
 - Optimized PRAGMA settings for performance
 """
 
+import os
 import sqlite3
 import threading
 import logging
@@ -209,7 +210,8 @@ class ThreadLocalSQLiteManager:
 
 # Global instances for different databases
 _retry_queue_manager: Optional[ThreadLocalSQLiteManager] = None
-_cache_manager: Optional[ThreadLocalSQLiteManager] = None
+_cache_managers: Dict[str, ThreadLocalSQLiteManager] = {}
+_cache_managers_lock = threading.Lock()
 
 
 def get_retry_queue_manager(db_path: str = "reddit_stash_retry_queue.db") -> ThreadLocalSQLiteManager:
@@ -221,8 +223,11 @@ def get_retry_queue_manager(db_path: str = "reddit_stash_retry_queue.db") -> Thr
 
 
 def get_cache_manager(db_path: str = "retry_queue.db") -> ThreadLocalSQLiteManager:
-    """Get global cache SQLite manager."""
-    global _cache_manager
-    if _cache_manager is None:
-        _cache_manager = ThreadLocalSQLiteManager(db_path)
-    return _cache_manager
+    """Get the SQLite manager for a cache database (one shared manager per path)."""
+    key = os.path.abspath(db_path)
+    with _cache_managers_lock:
+        manager = _cache_managers.get(key)
+        if manager is None:
+            manager = ThreadLocalSQLiteManager(db_path)
+            _cache_managers[key] = manager
+        return manager

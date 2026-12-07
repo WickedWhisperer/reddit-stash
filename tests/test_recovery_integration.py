@@ -123,21 +123,15 @@ class TestRecoveryIntegration(unittest.TestCase):
             else:
                 return MockDownloader(should_fail=False)  # Always succeed
 
-        # Patch the recovery service and downloader
+        def fake_download_once(url, save_path):
+            if url == original_url:
+                return None
+            path = os.path.join(save_path, "downloaded_file.jpg")
+            open(path, "wb").write(b"x")
+            return path
+
         with patch.object(self.download_manager, '_recovery_service', recovery_service):
-            with patch.object(self.download_manager, '_get_service_for_url') as mock_get_service:
-                # Setup mock service return
-                mock_get_service.return_value = ('generic', mock_downloader_factory(original_url))
-
-                # Mock the second call for recovered URL
-                def side_effect(url):
-                    if url == original_url:
-                        return ('generic', mock_downloader_factory(original_url))
-                    else:
-                        return ('generic', mock_downloader_factory(recovered_url))
-
-                mock_get_service.side_effect = side_effect
-
+            with patch.object(self.download_manager, '_download_once', side_effect=fake_download_once) as mock_get_service:
                 print(f"  Testing download of: {original_url}")
                 print(f"  Expected recovery URL: {recovered_url}")
 
@@ -165,8 +159,7 @@ class TestRecoveryIntegration(unittest.TestCase):
         mock_downloader = MockDownloader(should_fail=True, fail_count=999)
 
         with patch.object(self.download_manager, '_recovery_service', recovery_service):
-            with patch.object(self.download_manager, '_get_service_for_url') as mock_get_service:
-                mock_get_service.return_value = ('generic', mock_downloader)
+            with patch.object(self.download_manager, '_download_once', return_value=None) as mock_get_service:
 
                 print(f"  Testing download of: {original_url}")
 
@@ -178,8 +171,7 @@ class TestRecoveryIntegration(unittest.TestCase):
 
                 # Check that URL failure is tracked (permanent or transient)
                 with self.download_manager._url_lock:
-                    is_tracked = (original_url in self.download_manager._permanent_failures or
-                                  original_url in self.download_manager._transient_failures)
+                    is_tracked = original_url in self.download_manager._failed_urls
                 print(f"    URL failure tracked: {'✅ Yes' if is_tracked else '❌ No'}")
                 self.assertTrue(is_tracked)
 
@@ -200,8 +192,7 @@ class TestRecoveryIntegration(unittest.TestCase):
         mock_downloader = MockDownloader(should_fail=True, fail_count=999)
 
         with patch.object(self.download_manager, '_recovery_service', recovery_service):
-            with patch.object(self.download_manager, '_get_service_for_url') as mock_get_service:
-                mock_get_service.return_value = ('generic', mock_downloader)
+            with patch.object(self.download_manager, '_download_once', return_value=None) as mock_get_service:
 
                 print(f"  Testing download of: {original_url}")
 
@@ -230,8 +221,7 @@ class TestRecoveryIntegration(unittest.TestCase):
         mock_downloader = MockDownloader(should_fail=True, fail_count=999)
 
         with patch.object(self.download_manager, '_recovery_service', recovery_service):
-            with patch.object(self.download_manager, '_get_service_for_url') as mock_get_service:
-                mock_get_service.return_value = ('generic', mock_downloader)
+            with patch.object(self.download_manager, '_download_once', return_value=None) as mock_get_service:
 
                 print(f"  Testing download of: {original_url}")
 
@@ -243,8 +233,7 @@ class TestRecoveryIntegration(unittest.TestCase):
 
                 # Should still be tracked as failed despite recovery exception
                 with self.download_manager._url_lock:
-                    is_tracked = (original_url in self.download_manager._permanent_failures or
-                                  original_url in self.download_manager._transient_failures)
+                    is_tracked = original_url in self.download_manager._failed_urls
                 print(f"    URL failure tracked after exception: {'✅ Yes' if is_tracked else '❌ No'}")
                 self.assertTrue(is_tracked)
 
@@ -261,8 +250,7 @@ class TestRecoveryIntegration(unittest.TestCase):
         mock_downloader = MockDownloader(should_fail=True, fail_count=999)
 
         with patch.object(self.download_manager, '_recovery_service', recovery_service):
-            with patch.object(self.download_manager, '_get_service_for_url') as mock_get_service:
-                mock_get_service.return_value = ('generic', mock_downloader)
+            with patch.object(self.download_manager, '_download_once', return_value=None) as mock_get_service:
 
                 print(f"  Testing multiple downloads of: {original_url}")
 
@@ -468,3 +456,33 @@ if __name__ == '__main__':
     exit_code = 0 if result.wasSuccessful() else 1
     print(f"\n{'✅ All integration tests passed!' if exit_code == 0 else '❌ Some integration tests failed!'}")
     exit(exit_code)
+
+class TestRecoveryConfig(unittest.TestCase):
+    """The settings-backed MediaConfig must feed ContentRecoveryService."""
+
+    def test_media_config_exposes_recovery_section(self):
+        from utils.feature_flags import FeatureFlags
+        import configparser
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            fh.write("[Recovery]\nuse_wayback_machine = false\ntimeout_seconds = 7\n")
+            path = fh.name
+        try:
+            cfg = FeatureFlags(path).get_media_config().get_recovery_config()
+        finally:
+            os.unlink(path)
+        self.assertFalse(cfg["use_wayback_machine"])
+        self.assertEqual(cfg["timeout_seconds"], 7)
+        self.assertTrue(cfg["use_pushshift_api"])  # default when unset
+
+    def test_real_service_builds_from_default_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            service = ContentRecoveryService(cache_path=os.path.join(d, "cache.db"))
+            self.assertTrue(service.is_enabled())
+
+    def test_cache_managers_are_per_path(self):
+        from utils.sqlite_manager import get_cache_manager
+        with tempfile.TemporaryDirectory() as d:
+            a = get_cache_manager(os.path.join(d, "a.db"))
+            b = get_cache_manager(os.path.join(d, "b.db"))
+            self.assertIsNot(a, b)
+            self.assertIs(a, get_cache_manager(os.path.join(d, "a.db")))
