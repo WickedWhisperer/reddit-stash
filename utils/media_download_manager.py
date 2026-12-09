@@ -14,6 +14,7 @@ import requests
 
 from utils.content_recovery.recovery_service import ContentRecoveryService
 from utils.feature_flags import get_media_config
+from utils.safe_fetch import safe_get
 from utils.media_quota import (
     MediaLimitExceeded, file_signature, media_size_limit,
     register_downloaded_file, stream_response_to_file,
@@ -208,7 +209,7 @@ def _fetch_html(url: str) -> str:
     }
 
     try:
-        response = requests.get(url, headers=headers, timeout=20, allow_redirects=True)
+        response = safe_get(url, headers=headers, timeout=20)
         response.raise_for_status()
         return response.text or ""
     except Exception as exc:
@@ -368,7 +369,7 @@ class MediaDownloadManager:
     def _download_with_requests(self, url: str, save_path: str) -> Optional[str]:
         response = None
         try:
-            response = requests.get(
+            response = safe_get(
                 url,
                 stream=True,
                 timeout=(10, int(get_media_config().download_timeout())),

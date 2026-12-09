@@ -13,6 +13,7 @@ import requests
 from praw.models import Comment, Submission
 from utils.env_config import get_ignore_tls_errors
 from utils.feature_flags import get_media_config
+from utils.safe_fetch import safe_get
 from utils.config_paths import get_storage_provider
 from utils.media_services.reddit_media import RedditMediaDownloader
 from utils.praw_helpers import RecoveredItem, create_recovery_metadata_markdown
@@ -215,7 +216,7 @@ def _download_image_fallback(
         if ignore_tls_errors:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             request_kwargs["verify"] = False
-        response = requests.get(image_url, **request_kwargs)
+        response = safe_get(image_url, **request_kwargs)
         response.raise_for_status()
 
         extension = os.path.splitext(urlparse(image_url).path)[1].lower()
