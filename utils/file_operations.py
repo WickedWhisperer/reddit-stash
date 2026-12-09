@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import configparser
+import io
 import logging
 import os
 import threading
@@ -90,6 +91,23 @@ def get_existing_files_from_dir(save_directory):
     """Index recognized Markdown archive files using the canonical save key."""
     return {key for key, _info in iter_archive_index(save_directory)}
 
+class _FinalNameWriter(io.TextIOWrapper):
+    """UTF-8 text writer on a temporary file that reports the *final* path as ``name``.
+
+    save_function derives the media folder and links from ``handle.name``. A plain
+    ``os.fdopen(fd)`` handle has an integer name, and the temp ``.part`` name would
+    put media next to the wrong path, so the name shown is the destination.
+    """
+
+    def __init__(self, raw, final_path: str):
+        super().__init__(raw, encoding="utf-8")
+        self._final_path = final_path
+
+    @property
+    def name(self):  # type: ignore[override]
+        return self._final_path
+
+
 def save_to_file(
     content,
     file_path,
@@ -153,7 +171,7 @@ def save_to_file(
             suffix=".part",
             dir=parent,
         )
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with _FinalNameWriter(os.fdopen(fd, "wb"), file_path) as handle:
             save_function(
                 content,
                 handle,
