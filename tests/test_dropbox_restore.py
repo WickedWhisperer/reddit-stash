@@ -109,3 +109,85 @@ def test_download_requests_use_the_cased_remote_path(tmp_path):
     dp._download_directory_tree(dbx, "/reddit", str(tmp_path))
     assert "/reddit/AskReddit/POST_abc123.md" in dbx.downloads
     assert not any(p == p.lower() and p != "/reddit/file_log.json" and "POST_" in p.upper() and p.islower() for p in dbx.downloads)
+
+
+# --- LOG-mode download guard and per-file upload failures -------------------------
+
+from dropbox.exceptions import ApiError  # noqa: E402
+from utils.storage.base import StorageFileInfo  # noqa: E402
+
+
+def _not_found_download():
+    return ApiError("rid", dropbox_files.DownloadError.path(dropbox_files.LookupError.not_found), "", "en")
+
+
+def _not_found_list():
+    return ApiError("rid", dropbox_files.ListFolderError.path(dropbox_files.LookupError.not_found), "", "en")
+
+
+class LogDbx(FakeDbx):
+    """files_download of file_log.json fails with not_found unless the log exists."""
+
+    def __init__(self, files, folder_exists=True):
+        super().__init__(files)
+        self.folder_exists = folder_exists
+
+    def files_download(self, path):
+        if path.lower() not in {p.lower() for p in self.files}:
+            raise _not_found_download()
+        return super().files_download(path)
+
+    def files_list_folder(self, path, recursive=False):
+        if not self.folder_exists:
+            raise _not_found_list()
+        return super().files_list_folder(path, recursive)
+
+
+def _provider(dbx, monkeypatch):
+    monkeypatch.setattr(dp.time, "sleep", lambda *_: None)
+    provider = dp.DropboxStorageProvider("/reddit")
+    provider._dbx = dbx
+    return provider
+
+
+def test_log_mode_downloads_only_the_log(tmp_path, monkeypatch):
+    dbx = LogDbx(FILES)
+    result = _provider(dbx, monkeypatch).download_directory("/reddit", str(tmp_path), "LOG")
+    assert result.failed == 0 and result.downloaded == 1
+    assert dbx.downloads == ["/reddit/file_log.json"]
+    assert [p.name for p in tmp_path.iterdir()] == ["file_log.json"]
+
+
+def test_log_mode_empty_folder_is_a_fresh_start(tmp_path, monkeypatch):
+    dbx = LogDbx({}, folder_exists=False)
+    result = _provider(dbx, monkeypatch).download_directory("/reddit", str(tmp_path), "LOG")
+    assert result.failed == 0 and not result.errors
+
+
+def test_log_mode_archive_without_log_refuses_to_start_fresh(tmp_path, monkeypatch):
+    files = {k: v for k, v in FILES.items() if not k.endswith("file_log.json")}
+    result = _provider(LogDbx(files), monkeypatch).download_directory("/reddit", str(tmp_path), "LOG")
+    assert result.failed == 1
+    assert "no file_log.json" in result.errors[0]
+    assert not (tmp_path / "file_log.json").exists()
+
+
+def test_one_unreadable_file_is_reported_not_fatal(tmp_path, monkeypatch):
+    for name in ("good.md", "bad.md"):
+        (tmp_path / name).write_text(name)
+    provider = _provider(object(), monkeypatch)
+    uploaded = []
+    monkeypatch.setattr(provider, "list_files", lambda _d: [
+        StorageFileInfo(remote_path="/reddit/bad.md", content_hash="x" * 64, size_bytes=1),
+    ])
+    monkeypatch.setattr(provider, "_raw_upload", lambda path, remote: uploaded.append(remote) or 4)
+
+    def hashing(path):
+        if path.endswith("bad.md"):
+            raise OSError("permission denied")
+        return "y" * 64
+
+    monkeypatch.setattr(dp, "_dropbox_content_hash", hashing)
+    result = provider.upload_directory(str(tmp_path), "/reddit", "LOG")
+    assert result.uploaded == 1 and uploaded == ["/reddit/good.md"]
+    assert result.failed == 1 and "bad.md" in result.errors[0]

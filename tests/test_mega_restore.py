@@ -353,3 +353,74 @@ def test_exact_path_lookup_lists_only_the_parent_directory(monkeypatch):
     assert len(matches) == 1
     lsjson_calls = [c for c in fake.run_calls if c[0] == "lsjson"]
     assert lsjson_calls and all("--recursive" not in c for c in lsjson_calls)
+
+
+# --- remote configuration and error classification -------------------------------
+
+
+def _config_provider(monkeypatch, listremotes_out, env):
+    provider = MegaStorageProvider(mega_remote="mega")
+    calls = []
+
+    def fake_run(args, *, check=False, timeout=0):
+        calls.append(args)
+        if args[0] == "listremotes":
+            return subprocess.CompletedProcess(args, 0, listremotes_out, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+    for key in ("MEGA_EMAIL", "MEGA_PASSWORD", "MEGA_2FA"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return provider, calls
+
+
+def test_config_create_obscures_password_and_keeps_flags_last(monkeypatch):
+    provider, calls = _config_provider(
+        monkeypatch, "", {"MEGA_EMAIL": "a@b.c", "MEGA_PASSWORD": "A" * 30, "MEGA_2FA": "123456"}
+    )
+    provider.connect()
+    create = next(c for c in calls if c[0] == "config")
+    assert "--obscure" in create and "--non-interactive" in create
+    assert create.index("2fa") < create.index("--obscure")  # key/value pairs before flags
+
+
+def test_remote_name_must_match_exactly(monkeypatch):
+    provider, calls = _config_provider(
+        monkeypatch, "oldmega:\nmega2:\n", {"MEGA_EMAIL": "a@b.c", "MEGA_PASSWORD": "pw"}
+    )
+    provider.connect()
+    assert any(c[0] == "config" for c in calls)  # "oldmega:" must not count as "mega:"
+
+
+def test_existing_remote_is_not_recreated(monkeypatch):
+    provider, calls = _config_provider(monkeypatch, "other:\nmega:\n", {})
+    provider.connect()
+    assert not any(c[0] == "config" for c in calls)
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Failed to copyto: object not found", True),
+    ("error reading source root directory: directory not found", True),
+    ("Failed to create file system for \"mega:\": couldn't login: Object (typically, node or user) not found", False),
+    ("couldn't login: wrong password", False),
+    ("connection reset by peer", False),
+    ("", False),
+])
+def test_is_missing_error(text, expected):
+    assert mega_provider.is_missing_error(text) is expected
+
+
+def test_manifest_login_failure_raises_instead_of_empty(monkeypatch):
+    provider = MegaStorageProvider()
+    provider._connected = True
+
+    def fake_run(args, *, check=False, timeout=0):
+        return subprocess.CompletedProcess(
+            args, 1, "", "couldn't login: Object (typically, node or user) not found"
+        )
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+    with pytest.raises(RuntimeError):
+        provider._load_remote_manifest("/reddit")

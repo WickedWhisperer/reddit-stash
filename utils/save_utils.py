@@ -13,6 +13,7 @@ import requests
 from praw.models import Comment, Submission
 from utils.env_config import get_ignore_tls_errors
 from utils.feature_flags import get_media_config
+from utils.safe_fetch import safe_get
 from utils.config_paths import get_storage_provider
 from utils.media_services.reddit_media import RedditMediaDownloader
 from utils.praw_helpers import RecoveredItem, create_recovery_metadata_markdown
@@ -215,7 +216,7 @@ def _download_image_fallback(
         if ignore_tls_errors:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             request_kwargs["verify"] = False
-        response = requests.get(image_url, **request_kwargs)
+        response = safe_get(image_url, **request_kwargs)
         response.raise_for_status()
 
         extension = os.path.splitext(urlparse(image_url).path)[1].lower()
@@ -351,6 +352,20 @@ def _get_video_download_url(submission: Submission) -> str:
     return submission.url
 
 
+def _relative_media_link(markdown_file, media_path):
+    """Path of a media file relative to the Markdown file that links to it.
+
+    Absolute paths (e.g. /home/runner/work/...) break as soon as the archive is
+    restored or opened on another machine, so links must stay relative.
+    """
+    try:
+        start = os.path.dirname(os.path.abspath(markdown_file.name))
+        relative = os.path.relpath(os.path.abspath(media_path), start=start)
+    except (AttributeError, TypeError, ValueError):
+        return str(media_path).replace("\\", "/")
+    return relative.replace("\\", "/")
+
+
 def _track_media_size(size: int) -> None:
     """Track accumulated media download sizes per-thread."""
     if not hasattr(_media_size_local, "size"):
@@ -415,7 +430,7 @@ def _save_submission_media(
                 path, size = results[idx]
                 gallery_url = gallery_images[idx - 1]["url"]
                 if path:
-                    f.write(f"![Gallery Image {idx}]({path})\n")
+                    f.write(f"![Gallery Image {idx}]({_relative_media_link(f, path)})\n")
                     _track_media_size(size)
                 else:
                     f.write(f"![Gallery Image {idx}]({gallery_url})\n")
@@ -442,7 +457,7 @@ def _save_submission_media(
                 ignore_tls_errors,
             )
             if video_path:
-                f.write(f"**Video:** [{os.path.basename(video_path)}]({video_path})\n")
+                f.write(f"**Video:** [{os.path.basename(video_path)}]({_relative_media_link(f, video_path)})\n")
                 f.write(f"**Original Video URL:** [Link]({submission.url})\n")
                 _track_media_size(video_size)
             else:
@@ -460,7 +475,7 @@ def _save_submission_media(
                 ignore_tls_errors,
             )
             if image_path:
-                f.write(f"![Image]({image_path})\n")
+                f.write(f"![Image]({_relative_media_link(f, image_path)})\n")
                 f.write(f"**Original Image URL:** [Link]({submission.url})\n")
                 _track_media_size(image_size)
             else:
@@ -684,7 +699,7 @@ def process_comments(
                 ignore_tls_errors,
             )
             if image_path:
-                f.write(f"{bq}![Image]({image_path})\n")
+                f.write(f"{bq}![Image]({_relative_media_link(f, image_path)})\n")
                 f.write(f"{bq}*Original Image URL: [Link]({image_url})*\n\n")
                 _track_media_size(image_size)
             else:

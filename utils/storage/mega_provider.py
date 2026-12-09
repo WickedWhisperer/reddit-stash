@@ -30,6 +30,27 @@ LIST_TIMEOUT = 1800         # seconds, recursive lsjson of a large archive
 TRANSFER_TIMEOUT = 3600     # seconds, a single file or one restore batch
 
 
+# What rclone prints when a path really is missing, versus when MEGA login fails.
+# go-mega reports a failed login as "Object (typically, node or user) not found",
+# which a loose "not found" test would mistake for a missing file.
+_MISSING_MARKERS = (
+    "directory not found", "path not found", "object not found", "file not found",
+    "directory does not exist", "path does not exist", "doesn't exist",
+)
+_LOGIN_FAILURE_MARKERS = (
+    "couldn't login", "could not login", "failed to create file system",
+    "typically, node or user", "invalid credentials", "wrong password",
+)
+
+
+def is_missing_error(detail: str) -> bool:
+    """True only when rclone's error text says the remote path does not exist."""
+    lowered = (detail or "").lower()
+    if any(marker in lowered for marker in _LOGIN_FAILURE_MARKERS):
+        return False
+    return any(marker in lowered for marker in _MISSING_MARKERS)
+
+
 class RcloneTimeout(RuntimeError):
     """An rclone process exceeded its time limit and was killed."""
 
@@ -124,7 +145,8 @@ class MegaStorageProvider(StorageProviderProtocol):
             raise RuntimeError(
                 f"Could not inspect configured rclone remotes: {detail or 'unknown error'}"
             )
-        if f"{self._mega_remote}:" in result.stdout:
+        configured = {line.strip() for line in result.stdout.splitlines()}
+        if f"{self._mega_remote}:" in configured:
             return
 
         email = os.getenv("MEGA_EMAIL")
@@ -139,10 +161,15 @@ class MegaStorageProvider(StorageProviderProtocol):
         args = [
             "config", "create", self._mega_remote, "mega",
             "user", email, "pass", password,
-            "--non-interactive",
         ]
         if twofa:
             args.extend(["2fa", twofa])
+        args.extend([
+            # Without --obscure rclone guesses whether a long alphanumeric password
+            # is already obscured and may store it unchanged, which breaks login.
+            "--obscure",
+            "--non-interactive",
+        ])
         self._run(args, check=True)
 
     def connect(self) -> None:
@@ -164,8 +191,7 @@ class MegaStorageProvider(StorageProviderProtocol):
             local = os.path.join(tmp, self.MANIFEST_NAME)
             proc = self._run(["copyto", remote_path, local])
             if proc.returncode != 0:
-                text = (proc.stderr or proc.stdout or "").lower()
-                if "not found" in text or "does not exist" in text:
+                if is_missing_error(proc.stderr or proc.stdout or ""):
                     return {}
                 raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "Failed to read MEGA manifest")
             try:
@@ -234,12 +260,7 @@ class MegaStorageProvider(StorageProviderProtocol):
         proc = self._run(args, timeout=LIST_TIMEOUT)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
-            lowered = detail.lower()
-            missing_markers = (
-                "directory not found", "path not found", "object not found",
-                "directory does not exist", "path does not exist", "doesn't exist",
-            )
-            if any(marker in lowered for marker in missing_markers):
+            if is_missing_error(detail):
                 return []
             raise RuntimeError(
                 f"rclone lsjson failed for {remote_spec!r} (exit {proc.returncode}): "
@@ -435,8 +456,7 @@ class MegaStorageProvider(StorageProviderProtocol):
             if proc.returncode == 0:
                 size = os.path.getsize(local_file)
                 return SyncResult(downloaded=1, bytes_transferred=size, elapsed_seconds=time.time() - start)
-            text = (proc.stderr or proc.stdout or "").lower()
-            if "not found" in text or "does not exist" in text:
+            if is_missing_error(proc.stderr or proc.stdout or ""):
                 continue
             return SyncResult(
                 failed=1,

@@ -12,7 +12,9 @@ from urllib.parse import urlparse
 
 import requests
 
+from utils.content_recovery.recovery_service import ContentRecoveryService
 from utils.feature_flags import get_media_config
+from utils.safe_fetch import safe_get
 from utils.media_quota import (
     MediaLimitExceeded, file_signature, media_size_limit,
     register_downloaded_file, stream_response_to_file,
@@ -207,7 +209,7 @@ def _fetch_html(url: str) -> str:
     }
 
     try:
-        response = requests.get(url, headers=headers, timeout=20, allow_redirects=True)
+        response = safe_get(url, headers=headers, timeout=20)
         response.raise_for_status()
         return response.text or ""
     except Exception as exc:
@@ -349,6 +351,11 @@ class MediaDownloadManager:
         self._downloaded_urls: Dict[str, str] = {}
         self._failed_urls: Dict[str, int] = {}
         self._reddit_downloader = RedditMediaDownloader()
+        try:
+            self._recovery_service = ContentRecoveryService()
+        except Exception as exc:
+            self._logger.warning(f"Content recovery unavailable: {exc}")
+            self._recovery_service = None
         self._download_semaphore = threading.BoundedSemaphore(
             max(1, int(get_media_config().max_concurrent_downloads()))
         )
@@ -362,7 +369,7 @@ class MediaDownloadManager:
     def _download_with_requests(self, url: str, save_path: str) -> Optional[str]:
         response = None
         try:
-            response = requests.get(
+            response = safe_get(
                 url,
                 stream=True,
                 timeout=(10, int(get_media_config().download_timeout())),
@@ -610,66 +617,62 @@ class MediaDownloadManager:
                         return materialized
                 self._downloaded_urls.pop(url, None)
 
+        local_path = None
         try:
-            if _is_reddit_media(url):
-                result = self._reddit_downloader.download(url, save_path)
-                if getattr(result, "is_success", False) and getattr(result, "local_path", None):
-                    local_path = result.local_path
-                    with self._url_lock:
-                        self._downloaded_urls[url] = local_path
-                    return local_path
-
-                self._record_failure(url)
-                return None
-
-            if _is_redgifs(url):
-                local_path = self._download_redgifs(url, save_path)
-                if local_path:
-                    with self._url_lock:
-                        self._downloaded_urls[url] = local_path
-                    return local_path
-
-                self._record_failure(url)
-                return None
-
-            if _is_video_page(url):
-                local_path = self._download_with_ytdlp(url, save_path)
-                if local_path:
-                    with self._url_lock:
-                        self._downloaded_urls[url] = local_path
-                    return local_path
-
-                local_path = self._download_with_requests(url, save_path)
-                if local_path:
-                    with self._url_lock:
-                        self._downloaded_urls[url] = local_path
-                    return local_path
-
-                self._record_failure(url)
-                return None
-
-            if _is_direct_image(url):
-                local_path = self._download_with_requests(url, save_path)
-                if local_path:
-                    with self._url_lock:
-                        self._downloaded_urls[url] = local_path
-                    return local_path
-
-                self._record_failure(url)
-                return None
-
-            local_path = self._download_with_requests(url, save_path)
-            if local_path:
-                with self._url_lock:
-                    self._downloaded_urls[url] = local_path
-                return local_path
-
-            self._record_failure(url)
-            return None
-
+            local_path = self._download_once(url, save_path)
         except Exception as exc:
             self._logger.error(f"Exception during media download from {url}: {exc}")
-            self._record_failure(url)
+
+        if not local_path:
+            local_path = self._try_recovery(url, save_path)
+
+        if local_path:
+            with self._url_lock:
+                self._downloaded_urls[url] = local_path
+            return local_path
+
+        self._record_failure(url)
+        return None
+
+    def _download_once(self, url: str, save_path: str) -> Optional[str]:
+        """Dispatch one download attempt by URL type. No caching, no recovery."""
+        if _is_reddit_media(url):
+            result = self._reddit_downloader.download(url, save_path)
+            if getattr(result, "is_success", False) and getattr(result, "local_path", None):
+                return result.local_path
+            return None
+
+        if _is_redgifs(url):
+            return self._download_redgifs(url, save_path)
+
+        if _is_video_page(url):
+            return self._download_with_ytdlp(url, save_path) or self._download_with_requests(url, save_path)
+
+        return self._download_with_requests(url, save_path)
+
+    def _try_recovery(self, url: str, save_path: str) -> Optional[str]:
+        """Ask the content recovery service for an archived copy and download that.
+
+        Returns the saved path, or None. Never raises: recovery is best effort and
+        must not turn a failed download into a crashed run.
+        """
+        service = self._recovery_service
+        if service is None:
+            return None
+        try:
+            if not service.is_enabled():
+                return None
+            self._logger.debug(f"Attempting content recovery for failed URL: {url}")
+            result = service.attempt_recovery(url, "download failed")
+            recovered_url = getattr(result, "recovered_url", None)
+            if not getattr(result, "success", False) or not recovered_url:
+                return None
+            local_path = self._download_once(recovered_url, save_path)
+            if local_path:
+                self._logger.info(f"Recovered {url} from {recovered_url}")
+            return local_path
+        except Exception as exc:
+            self._logger.warning(f"Content recovery failed for {url}: {exc}")
             return None
 
     def get_service_health(self) -> Dict[str, Any]:

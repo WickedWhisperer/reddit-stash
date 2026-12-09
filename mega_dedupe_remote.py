@@ -11,6 +11,29 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 
+# Archive bookkeeping and Markdown are never "duplicates" of each other: Markdown
+# files link to media by relative path, and the log/manifest are unique by design.
+PROTECTED_NAMES = {"file_log.json", "media_manifest.json", "media_usage.sqlite3"}
+PROTECTED_SUFFIXES = (".md", ".json", ".sqlite3", ".csv")
+PROTECTED_DIRS = {".reddit-stash-staging", "gdpr_data"}
+
+
+def is_candidate(entry: dict) -> bool:
+    path = Path(entry["Path"])
+    if path.name in PROTECTED_NAMES or path.name.lower().endswith(PROTECTED_SUFFIXES):
+        return False
+    return not any(part in PROTECTED_DIRS for part in path.parts)
+
+
+def group_candidates(entries: List[dict]) -> Dict[Tuple[str, int], List[dict]]:
+    """Group media files that share filename and size; keep only groups of 2+."""
+    groups: Dict[Tuple[str, int], List[dict]] = defaultdict(list)
+    for e in entries:
+        if is_candidate(e):
+            groups[(Path(e["Path"]).name, e["Size"])].append(e)
+    return {k: v for k, v in groups.items() if len(v) > 1}
+
+
 def rclone_lsjson(remote: str) -> List[dict]:
     proc = subprocess.run(
         ["rclone", "lsjson", "-R", "--files-only", remote],
@@ -51,16 +74,17 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.apply and args.skip_verify:
+        parser.error(
+            "--apply cannot be combined with --skip-verify: matching name and size is not "
+            "proof of identical content, and deleted files cannot be recovered."
+        )
+
     print(f"Listing {args.remote} (metadata only, no content transfer)...")
     entries = rclone_lsjson(args.remote)
     print(f"Found {len(entries)} file(s).")
 
-    groups: Dict[Tuple[str, int], List[dict]] = defaultdict(list)
-    for e in entries:
-        key = (Path(e["Path"]).name, e["Size"])
-        groups[key].append(e)
-
-    dup_groups = {k: v for k, v in groups.items() if len(v) > 1}
+    dup_groups = group_candidates(entries)
     candidate_file_count = sum(len(v) for v in dup_groups.values())
     print(
         f"{len(dup_groups)} candidate duplicate group(s) by filename+size "
@@ -103,6 +127,11 @@ def main() -> int:
         print(f"Wrote manifest to {manifest_path}")
 
     if args.apply:
+        if to_delete:
+            print(
+                "WARNING: Markdown files link to media by relative path. Deleting a copy "
+                "from another folder breaks those links; check the manifest first."
+            )
         for rel in to_delete:
             remote_path = f"{args.remote}/{rel}"
             print(f"Deleting {remote_path}")
