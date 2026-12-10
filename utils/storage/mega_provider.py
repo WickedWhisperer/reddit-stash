@@ -751,8 +751,11 @@ class MegaStorageProvider(StorageProviderProtocol):
             if duplicate_errors:
                 errors.extend(duplicate_errors[:20])
                 failed += len(duplicate_errors)
+            markdown_only = check_type.upper() == "MARKDOWN"
             for info in sorted(remote_entries, key=lambda i: self._norm_rel(i.remote_path)):
                 if duplicate_paths.get(self._norm_rel(info.remote_path), 0) > 1:
+                    continue
+                if markdown_only and not info.remote_path.lower().endswith(".md"):
                     continue
                 rel = self._norm_rel(info.remote_path)
                 if prefix and rel.startswith(prefix + "/"):

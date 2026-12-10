@@ -197,7 +197,9 @@ def _top_level_names(dbx, remote_directory: str) -> List[str]:
     return [entry.name for entry in result.entries]
 
 
-def _download_directory_tree(dbx, remote_directory: str, local_directory: str) -> SyncResult:
+def _download_directory_tree(
+    dbx, remote_directory: str, local_directory: str, suffixes: tuple = ()
+) -> SyncResult:
     start = time.time()
     remote_files = sorted(
         list_files_with_hashes(dbx, remote_directory),
@@ -207,6 +209,8 @@ def _download_directory_tree(dbx, remote_directory: str, local_directory: str) -
     errors: List[str] = []
 
     for info in remote_files:
+        if suffixes and not info.remote_path.lower().endswith(suffixes):
+            continue
         relative = info.remote_path[len(remote_directory):].lstrip("/")
         local_path = os.path.join(local_directory, relative)
 
@@ -480,7 +484,8 @@ class DropboxStorageProvider:
                     errors=[str(exc)],
                 )
 
-        return _download_directory_tree(self._dbx, remote_directory, local_directory)
+        suffixes = (".md", ".json") if check_type.upper() == "MARKDOWN" else ()
+        return _download_directory_tree(self._dbx, remote_directory, local_directory, suffixes)
 
     def get_provider_name(self) -> str:
         return "Dropbox"

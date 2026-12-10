@@ -80,3 +80,29 @@ def test_file_errors_skip_the_log_upload_and_return_1(setup):
     assert provider.log_uploads == []  # remote log is only replaced after a clean upload
     assert (archive / "file_log.json").exists()
     assert _strays(tmp_path) == []
+
+
+def test_download_check_type_override_is_passed_to_provider(monkeypatch, tmp_path):
+    import argparse
+    import storage_utils as su
+
+    seen = {}
+
+    class P:
+        def get_provider_name(self): return "fake"
+        def connect(self): pass
+        def download_directory(self, remote, local, check_type="DIR"):
+            seen["check_type"] = check_type
+            from utils.storage.base import SyncResult
+            return SyncResult()
+
+    cfg = type("C", (), {"provider": type("E", (), {"value": "dropbox"})(), "storage_root": "/r"})()
+    monkeypatch.setattr(su, "load_storage_config", lambda: cfg)
+    monkeypatch.setattr(su, "get_storage_provider", lambda c: P())
+    monkeypatch.setattr(su, "_connect", lambda p: None)
+    monkeypatch.setattr(su, "_load_local_dir", lambda **k: str(tmp_path))
+    monkeypatch.setattr(su, "_load_check_type", lambda: "LOG")
+    su.cmd_download(argparse.Namespace(check_type="MARKDOWN"))
+    assert seen["check_type"] == "MARKDOWN"
+    su.cmd_download(argparse.Namespace(check_type=None))
+    assert seen["check_type"] == "LOG"
