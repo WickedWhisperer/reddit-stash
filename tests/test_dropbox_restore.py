@@ -191,3 +191,19 @@ def test_one_unreadable_file_is_reported_not_fatal(tmp_path, monkeypatch):
     result = provider.upload_directory(str(tmp_path), "/reddit", "LOG")
     assert result.uploaded == 1 and uploaded == ["/reddit/good.md"]
     assert result.failed == 1 and "bad.md" in result.errors[0]
+
+
+def test_markdown_mode_skips_media_files(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    infos = [
+        SimpleNamespace(remote_path="/reddit/a/POST_1.md", content_hash="x" * 64),
+        SimpleNamespace(remote_path="/reddit/a/POST_1/pic.jpg", content_hash="y" * 64),
+        SimpleNamespace(remote_path="/reddit/file_log.json", content_hash="z" * 64),
+    ]
+    got = []
+    monkeypatch.setattr(dp, "list_files_with_hashes", lambda dbx, d: infos)
+    monkeypatch.setattr(dp, "_download_with_retry",
+                        lambda dbx, remote, local: (got.append(remote), (None, 1))[1])
+    result = dp._download_directory_tree(object(), "/reddit", str(tmp_path), (".md", ".json"))
+    assert got == ["/reddit/a/POST_1.md", "/reddit/file_log.json"]
+    assert result.downloaded == 2 and result.failed == 0

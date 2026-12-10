@@ -424,3 +424,13 @@ def test_manifest_login_failure_raises_instead_of_empty(monkeypatch):
     monkeypatch.setattr(provider, "_run", fake_run)
     with pytest.raises(RuntimeError):
         provider._load_remote_manifest("/reddit")
+
+
+def test_markdown_mode_restores_only_markdown(monkeypatch, tmp_path):
+    files = {"a/POST_1.md": b"md", "a/1.jpg": b"jpg", "a/2.mp4": b"mp4", "b/POST_2.md": b"md2"}
+    fake = FakeRclone(files)
+    provider = _provider(monkeypatch, fake)
+    result = provider.download_directory("/reddit", str(tmp_path), "MARKDOWN")
+    assert result.failed == 0 and result.downloaded == 3  # two Markdown files plus the log
+    assert (tmp_path / "a" / "POST_1.md").exists() and (tmp_path / "b" / "POST_2.md").exists()
+    assert not (tmp_path / "a" / "1.jpg").exists() and not (tmp_path / "a" / "2.mp4").exists()

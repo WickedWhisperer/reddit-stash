@@ -158,7 +158,7 @@ def _restore_pending_log(local_dir: str, pending_path: str | None) -> None:
         os.replace(pending_path, target)
 
 
-def cmd_download(_: argparse.Namespace) -> int:
+def cmd_download(args: argparse.Namespace) -> int:
     config = load_storage_config()
     provider = get_storage_provider(config)
     if provider is None:
@@ -166,7 +166,7 @@ def cmd_download(_: argparse.Namespace) -> int:
         return 1
     _connect(provider)
     local_dir = _load_local_dir(create=True, writable=True)
-    check_type = _load_check_type()
+    check_type = (getattr(args, "check_type", None) or _load_check_type()).upper()
     remote_dir = _remote_root_for(config.provider.value)
 
     print(f"Downloading from {provider.get_provider_name()} using {check_type} mode...")
@@ -323,6 +323,12 @@ def main() -> int:
     parser.add_argument("--source", choices=["dropbox", "s3", "mega"])
     parser.add_argument("--target", choices=["dropbox", "s3", "mega"])
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument(
+        "--check-type",
+        choices=["LOG", "DIR", "MARKDOWN"],
+        help="Override check_type for --download. MARKDOWN restores only .md files and the log "
+        "(used by media_repair.py); Dropbox and MEGA support it.",
+    )
     args = parser.parse_args()
     if args.download:
         return cmd_download(args)
