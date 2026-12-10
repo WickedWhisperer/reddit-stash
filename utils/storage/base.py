@@ -88,6 +88,10 @@ class StorageProviderProtocol(Protocol):
         """Get metadata for a single remote file, or None if not found."""
         ...
 
+    def delete_file(self, remote_path: str) -> bool:
+        """Delete one file; False if it did not exist."""
+        ...
+
     def file_exists(self, remote_path: str) -> bool:
         """Check whether a remote file exists."""
         ...

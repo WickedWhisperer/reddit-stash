@@ -8,7 +8,7 @@ yaml = pytest.importorskip("yaml")
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
-STORAGE_WRITERS = ["reddit_scraper.yml", "reddit-stash-mega-workflow.yml", "quarantine_duplicates.yml"]
+STORAGE_WRITERS = ["reddit_scraper.yml", "reddit-stash-mega-workflow.yml", "quarantine_duplicates.yml", "prune_archive.yml"]
 
 
 def _load(name):

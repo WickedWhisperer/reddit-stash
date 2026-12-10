@@ -409,6 +409,18 @@ class MegaStorageProvider(StorageProviderProtocol):
         size = os.path.getsize(local_path)
         return StorageFileInfo(remote_path=self._norm_rel(remote_path), size_bytes=size)
 
+    def delete_file(self, remote_path: str) -> bool:
+        """Delete one remote file. Returns False if it was already gone."""
+        self.connect()
+        target = self._remote_join("", self._norm_rel(remote_path))
+        proc = self._run(["deletefile", target])
+        if proc.returncode == 0:
+            return True
+        message = proc.stderr.strip() or proc.stdout.strip() or f"Failed deleting MEGA {target}"
+        if is_missing_error(message):
+            return False
+        raise RuntimeError(message)
+
     def get_file_info(self, remote_path: str) -> Optional[StorageFileInfo]:
         normalized = self._norm_rel(remote_path)
         parent = os.path.dirname(normalized)

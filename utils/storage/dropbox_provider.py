@@ -335,6 +335,20 @@ class DropboxStorageProvider:
         self._require_client()
         return list_files_with_hashes(self._dbx, remote_directory)
 
+    def delete_file(self, remote_path: str) -> bool:
+        """Delete one remote file. Returns False if it was already gone."""
+        self._require_client()
+        try:
+            self._dbx.files_delete_v2(remote_path)
+            return True
+        except _ApiError as exc:
+            try:
+                if exc.error.is_path_lookup() and exc.error.get_path_lookup().is_not_found():
+                    return False
+            except Exception:
+                pass
+            raise
+
     def get_file_info(self, remote_path: str) -> Optional[StorageFileInfo]:
         self._require_client()
         try:
