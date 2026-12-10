@@ -1,6 +1,6 @@
 name: MEGA housekeeping
 
-# Manual only. Removes the empty .reddit-stash-staging / .staging folders that older
+# Manual only. Removes the empty .reddit-stash-staging folders that older
 # uploads left behind, and permanently empties the MEGA rubbish bin (it counts against
 # your storage quota). Emptying the bin cannot be undone.
 
