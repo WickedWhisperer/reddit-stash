@@ -106,3 +106,51 @@ def test_download_check_type_override_is_passed_to_provider(monkeypatch, tmp_pat
     assert seen["check_type"] == "MARKDOWN"
     su.cmd_download(argparse.Namespace(check_type=None))
     assert seen["check_type"] == "LOG"
+
+
+def test_only_from_uploads_just_the_listed_files(monkeypatch, tmp_path):
+    import argparse
+    import os
+    import storage_utils as su
+
+    archive = tmp_path / "archive"
+    (archive / "a").mkdir(parents=True)
+    (archive / "a" / "POST_1.md").write_text("changed")
+    (archive / "a" / "POST_2.md").write_text("untouched")
+    (archive / "file_log.json").write_text("{}")
+    listing = tmp_path / "changed.txt"
+    listing.write_text("a/POST_1.md\n")
+
+    seen = {}
+
+    class P:
+        def get_provider_name(self): return "Fake"
+        def upload_directory(self, local, remote, check_type="DIR"):
+            seen["files"] = sorted(os.path.relpath(os.path.join(r, f), local)
+                                   for r, _, fs in os.walk(local) for f in fs)
+            from utils.storage.base import SyncResult
+            return SyncResult(uploaded=len(seen["files"]))
+
+    cfg = type("C", (), {"provider": type("E", (), {"value": "dropbox"})()})()
+    monkeypatch.setattr(su, "load_storage_config", lambda: cfg)
+    monkeypatch.setattr(su, "get_storage_provider", lambda c: P())
+    monkeypatch.setattr(su, "_connect", lambda p: None)
+    monkeypatch.setattr(su, "_load_local_dir", lambda **k: str(archive))
+    monkeypatch.setattr(su, "_load_check_type", lambda: "LOG")
+    monkeypatch.setattr(su, "_remote_root_for", lambda name: "/reddit")
+    assert su.cmd_upload(argparse.Namespace(only_from=str(listing))) == 0
+    assert seen["files"] == [os.path.join("a", "POST_1.md")]
+    assert (archive / "file_log.json").exists() and (archive / "a" / "POST_2.md").exists()
+
+
+def test_only_from_rejects_paths_outside_the_archive(monkeypatch, tmp_path):
+    import argparse
+    import storage_utils as su
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    listing = tmp_path / "changed.txt"
+    listing.write_text("../secret.txt\n")
+    (tmp_path / "secret.txt").write_text("x")
+    monkeypatch.setattr(su, "_load_local_dir", lambda **k: str(archive))
+    assert su.cmd_upload(argparse.Namespace(only_from=str(listing))) == 1

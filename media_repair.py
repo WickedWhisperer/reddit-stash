@@ -8,8 +8,8 @@ the media again and rewrites only the media section of the Markdown file.
 Typical use (the "Repair missing media" workflow does exactly this):
     python storage_utils.py --download --check-type MARKDOWN
     python media_repair.py                  # report only
-    python media_repair.py --apply          # download and rewrite
-    python storage_utils.py --upload
+    python media_repair.py --apply --changed-list changed.txt
+    python storage_utils.py --upload --only-from changed.txt
 
 Only link posts and galleries are handled (the "POST" categories). Media types that are
 switched off in the active settings file (download_images / download_videos) are reported
@@ -55,6 +55,7 @@ class RepairSummary:
     failed: int = 0
     not_for_this_cloud: int = 0
     errors: List[str] = field(default_factory=list)
+    changed: List[str] = field(default_factory=list)  # absolute paths written or downloaded
 
 
 def split_media_block(text: str):
@@ -232,6 +233,12 @@ def repair_archive(
                 log(f"  no change: {rel}")
                 continue
             _atomic_write(md_path, head + new_block + tail)
+            summary.changed.append(md_path)
+            base_dir = os.path.dirname(os.path.abspath(md_path))
+            for target in re.findall(r"\]\(([^)\s]+)\)", new_block):
+                full = os.path.normpath(os.path.join(base_dir, target))
+                if not _is_remote(target) and os.path.isfile(full):
+                    summary.changed.append(full)
             summary.repaired += 1
             log(f"  repaired: {rel}")
         except Exception as exc:  # one bad post must not stop the rest
@@ -247,6 +254,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--apply", action="store_true", help="download media and rewrite Markdown (default: report only)")
     parser.add_argument("--subreddit", help="only look at this subreddit folder")
     parser.add_argument("--limit", type=int, help="repair at most this many posts per run")
+    parser.add_argument("--changed-list", metavar="FILE",
+                        help="write the archive-relative paths of every file written or downloaded, "
+                        "for 'storage_utils.py --upload --only-from FILE'")
     args = parser.parse_args(argv)
 
     from storage_utils import _load_local_dir
@@ -268,6 +278,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         archive_dir, apply=args.apply, enabled_types=enabled, get_submission=get_submission,
         media_config=media_config, subreddit=args.subreddit, limit=args.limit,
     )
+    if args.changed_list:
+        rels = sorted({os.path.relpath(p, archive_dir).replace(os.sep, "/") for p in summary.changed})
+        with open(args.changed_list, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("".join(rel + "\n" for rel in rels))
+        print(f"{len(rels)} changed file(s) listed in {args.changed_list}")
     for err in summary.errors[:20]:
         print(f"error: {err}", file=sys.stderr)
     return 1 if summary.failed else 0

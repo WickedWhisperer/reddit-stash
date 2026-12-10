@@ -434,3 +434,120 @@ def test_markdown_mode_restores_only_markdown(monkeypatch, tmp_path):
     assert result.failed == 0 and result.downloaded == 3  # two Markdown files plus the log
     assert (tmp_path / "a" / "POST_1.md").exists() and (tmp_path / "b" / "POST_2.md").exists()
     assert not (tmp_path / "a" / "1.jpg").exists() and not (tmp_path / "a" / "2.mp4").exists()
+
+
+# --- batched upload ----------------------------------------------------------------
+
+
+def _local_provider(local_remote):
+    provider = MegaStorageProvider(mega_remote="stashtest")
+    provider._connected = True
+    provider._remote_prefix = lambda d="": f"stashtest:{local_remote}/{(d or '').strip('/')}".rstrip("/")
+    return provider
+
+
+@needs_rclone
+def test_real_rclone_batched_upload_replaces_adds_and_leaves_no_empty_staging(local_remote, tmp_path):
+    root = local_remote / "reddit"
+    (root / "a").mkdir(parents=True)
+    (root / "a" / "POST_1.md").write_bytes(b"old content")
+    (root / "a" / "keep.md").write_bytes(b"same")
+    provider = _local_provider(local_remote)
+
+    local = tmp_path / "local"
+    (local / "a").mkdir(parents=True)
+    (local / "b" / "deep").mkdir(parents=True)
+    (local / "a" / "POST_1.md").write_bytes(b"NEW content, longer")   # replaces
+    (local / "b" / "deep" / "pic one.jpg").write_bytes(b"\xff\xd8")   # new, special name
+    (local / "a" / "keep.md").write_bytes(b"same")
+
+    result = provider.upload_directory(str(local), "reddit", "DIR")
+    assert result.failed == 0, result.errors
+    assert (root / "a" / "POST_1.md").read_bytes() == b"NEW content, longer"
+    assert (root / "b" / "deep" / "pic one.jpg").read_bytes() == b"\xff\xd8"
+    assert result.uploaded >= 3  # 2 files + manifest
+
+    # no leftover staging folders (empty token dirs were the MEGA clutter)
+    for staging in (root / ".reddit-stash-staging", local_remote / "reddit.staging"):
+        leftovers = [p for p in staging.rglob("*")] if staging.exists() else []
+        assert leftovers == [], leftovers
+
+
+def test_upload_uses_a_fixed_number_of_rclone_processes(monkeypatch, tmp_path):
+    counts = {}
+    for n in (3, 120):
+        calls, moved = [], []
+
+        class P(MegaStorageProvider):
+            def _run(self, args, **kw):
+                calls.append(args[0])
+                if args[0] == "copyto" and args[1].startswith("stashtest:"):
+                    return subprocess.CompletedProcess(args, 1, "", "object not found")  # no remote manifest yet
+                if args[0] == "lsjson":
+                    return subprocess.CompletedProcess(args, 0, "[]", "")
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            def _run_streaming(self, args, *, timeout):
+                calls.append(args[0])
+                if args[0] == "move":
+                    moved.append(True)
+                return 0
+
+            def list_files(self, d, recursive=True):
+                if "staging" in d and not moved:
+                    return [mega_provider.StorageFileInfo(remote_path=f"{d}/{r}", size_bytes=s) for r, s in staged]
+                return []
+
+            def _stage_and_replace(self, *a, **k):
+                calls.append("stage")
+                return 1
+
+        local = tmp_path / f"l{n}"
+        (local / "sub").mkdir(parents=True)
+        staged = []
+        for i in range(n):
+            (local / "sub" / f"POST_{i}.md").write_bytes(b"x" * 5)
+            staged.append((f"sub/POST_{i}.md", 5))
+        provider = P(mega_remote="stashtest")
+        provider._connected = True
+        result = provider.upload_directory(str(local), "reddit", "DIR")
+        assert result.failed == 0, result.errors
+        counts[n] = len(calls)
+    assert counts[3] == counts[120]
+
+
+def test_incomplete_staging_blocks_replacement_of_old_files(monkeypatch, tmp_path):
+    deletes = []
+
+    class P(MegaStorageProvider):
+        def _run(self, args, **kw):
+            if args[0] == "delete":
+                deletes.append(args)
+            if args[0] == "copyto" and args[1].startswith("stashtest:"):
+                return subprocess.CompletedProcess(args, 1, "", "object not found")  # no remote manifest
+            return subprocess.CompletedProcess(args, 0, "[]" if args[0] == "lsjson" else "", "")
+
+        def _run_streaming(self, args, *, timeout):
+            return 0  # claims success but staged nothing
+
+        def list_files(self, d, recursive=True):
+            if d.endswith("reddit"):
+                return [mega_provider.StorageFileInfo(remote_path="reddit/sub/POST_1.md", size_bytes=3)]
+            return []  # staging is empty
+
+    local = tmp_path / "l"
+    (local / "sub").mkdir(parents=True)
+    (local / "sub" / "POST_1.md").write_bytes(b"newer")
+    provider = P(mega_remote="stashtest")
+    provider._connected = True
+    result = provider.upload_directory(str(local), "reddit", "DIR")
+    assert result.failed >= 1 and any("nothing was replaced" in e for e in result.errors)
+    assert deletes == []  # the old remote copy was never deleted
+
+
+def test_rclone_runs_with_hard_delete_unless_disabled(monkeypatch):
+    monkeypatch.delenv("RCLONE_MEGA_HARD_DELETE", raising=False)
+    monkeypatch.delenv("MEGA_KEEP_TRASH", raising=False)
+    assert MegaStorageProvider._rclone_env()["RCLONE_MEGA_HARD_DELETE"] == "true"
+    monkeypatch.setenv("MEGA_KEEP_TRASH", "1")
+    assert "RCLONE_MEGA_HARD_DELETE" not in MegaStorageProvider._rclone_env()

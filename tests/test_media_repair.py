@@ -124,3 +124,17 @@ def test_default_redownload_uses_real_media_step_and_relative_link(tmp_path, mon
     assert s.repaired == 1, s
     assert "![Image](abc.jpg)" in open(p).read()
     assert (tmp_path / "pics" / "abc.jpg").exists()
+
+
+def test_changed_list_has_markdown_and_new_media_only(tmp_path):
+    p = _post(tmp_path, "![Image](https://i.redd.it/a.jpg)\n")
+    _post(tmp_path, "![Image](https://i.redd.it/b.jpg)\n", name="POST_other.md")  # not repaired (limit)
+
+    def fake(submission, md_path, cfg):
+        open(os.path.join(os.path.dirname(md_path), "abc.jpg"), "wb").write(b"img")
+        return "![Image](abc.jpg)\n**Original Image URL:** [Link](https://i.redd.it/a.jpg)\n"
+
+    s = mr.repair_archive(str(tmp_path), apply=True, enabled_types={"images": True}, limit=1,
+                          get_submission=lambda i: object(), redownload=fake, log=lambda m: None)
+    rels = sorted(os.path.relpath(c, tmp_path) for c in s.changed)
+    assert rels == [os.path.join("pics", "POST_abc.md"), os.path.join("pics", "abc.jpg")]

@@ -62,6 +62,11 @@ class MegaStorageProvider(StorageProviderProtocol):
     # so batching turns thousands of logins into a handful.
     RESTORE_BATCH_SIZE = 1000
 
+    # Uploads are batched the same way: one rclone process (one login) per batch
+    # instead of 2-3 logins per file.
+    UPLOAD_BATCH_FILES = 500
+    UPLOAD_BATCH_BYTES = 2 * 1024 ** 3
+
     LEGACY_LOG_NAME = "log.json"
     CANONICAL_LOG_NAME = "file_log.json"
     MANIFEST_NAME = "media_manifest.json"
@@ -96,6 +101,19 @@ class MegaStorageProvider(StorageProviderProtocol):
     def _norm_rel(path: str) -> str:
         return str(path).replace(os.sep, "/").strip("/")
 
+    @staticmethod
+    def _rclone_env() -> Dict[str, str]:
+        """Environment for every rclone call.
+
+        MEGA counts the rubbish bin against the storage quota, and a replaced file
+        would otherwise sit there as a second copy. Hard delete removes it for good.
+        Set MEGA_KEEP_TRASH=1 to keep the old behaviour.
+        """
+        env = dict(os.environ)
+        if env.get("MEGA_KEEP_TRASH", "").strip().lower() not in {"1", "true", "yes"}:
+            env.setdefault("RCLONE_MEGA_HARD_DELETE", "true")
+        return env
+
     def _run(
         self,
         args: list[str],
@@ -115,6 +133,7 @@ class MegaStorageProvider(StorageProviderProtocol):
                 text=True,
                 capture_output=True,
                 timeout=timeout,
+                env=self._rclone_env(),
             )
         except subprocess.TimeoutExpired as exc:
             raise RcloneTimeout(
@@ -132,7 +151,9 @@ class MegaStorageProvider(StorageProviderProtocol):
         """
         self._require_rclone()
         try:
-            return subprocess.run(["rclone", *args], text=True, timeout=timeout).returncode
+            return subprocess.run(
+                ["rclone", *args], text=True, timeout=timeout, env=self._rclone_env()
+            ).returncode
         except subprocess.TimeoutExpired as exc:
             raise RcloneTimeout(
                 f"rclone {args[0] if args else ''} timed out after {int(timeout)}s"
@@ -343,6 +364,7 @@ class MegaStorageProvider(StorageProviderProtocol):
         """
         staging_directory = f"{self._norm_rel(remote_directory)}/{self.STAGING_DIR}".strip("/")
         self._run(["mkdir", self._remote_prefix(staging_directory)], check=True)
+        self._remove_empty_staging_dirs(remote_directory)
         pending = self.list_files(staging_directory)
         if pending:
             print(
@@ -352,6 +374,131 @@ class MegaStorageProvider(StorageProviderProtocol):
                 "remote files before manually removing anything from "
                 f"{self._remote_prefix(staging_directory)}."
             )
+
+    BATCH_STAGING_SUFFIX = ".staging"
+
+    def _batch_staging_root(self, root: str) -> str:
+        return f"{root}{self.BATCH_STAGING_SUFFIX}"
+
+    def _remove_empty_staging_dirs(self, remote_directory: str) -> None:
+        """Remove empty per-upload folders under the staging directory (best effort).
+
+        rmdirs only removes folders that are empty, so a staged file that is the only
+        verified copy of an item is never touched.
+        """
+        root = self._norm_rel(remote_directory)
+        targets = [f"{root}/{self.STAGING_DIR}".strip("/")]
+        if root:
+            targets.append(self._batch_staging_root(root))
+        for staging_directory in targets:
+            try:
+                proc = self._run(["rmdirs", self._remote_prefix(staging_directory), "--leave-root"], timeout=LIST_TIMEOUT)
+                if proc.returncode != 0 and not is_missing_error(proc.stderr or ""):
+                    print(f"NOTE: could not remove empty MEGA staging folders: {(proc.stderr or '').strip()[:200]}")
+            except RcloneTimeout:
+                print("NOTE: removing empty MEGA staging folders timed out; it will be retried next run.")
+
+    def empty_trash(self) -> bool:
+        """Permanently empty the MEGA rubbish bin (counts against the quota)."""
+        self.connect()
+        proc = self._run(["cleanup", self._remote_prefix("")], timeout=LIST_TIMEOUT)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "MEGA cleanup failed")
+        return True
+
+    def _upload_batch(
+        self,
+        local_directory: str,
+        remote_directory: str,
+        batch: List[tuple],
+    ) -> tuple[int, int, List[str]]:
+        """Upload (rel, size, existing_count) items with a handful of rclone processes.
+
+        Same safety order as the per-file path, but for the whole batch at once:
+        1. copy everything to a unique staging folder (one login),
+        2. check every staged file exists once with the local size,
+        3. only then delete the old copies of replaced files (one process),
+        4. move the staged files into place (server-side, one process) and check
+           that nothing is left in staging.
+        A failure at any point leaves the staged files in place for the next run.
+        Returns (uploaded, bytes, errors).
+        """
+        root = self._norm_rel(remote_directory)
+        token = uuid.uuid4().hex
+        # Staging sits next to the archive folder, not inside it: rclone refuses to move
+        # a folder into its own parent ("overlapping remotes").
+        stage_dir = f"{self._batch_staging_root(root)}/{token}"
+        stage_remote = self._remote_prefix(stage_dir)
+        final_remote = self._remote_prefix(root)
+        sizes = {rel: size for rel, size, _ in batch}
+        replaced = [rel for rel, _, existing in batch if existing]
+
+        with tempfile.TemporaryDirectory(prefix="reddit-stash-mega-up-") as tmp:
+            all_list = os.path.join(tmp, "all.txt")
+            with open(all_list, "w", encoding="utf-8", newline="\n") as fh:
+                for rel in sizes:
+                    fh.write(rel + "\n")
+
+            code = self._run_streaming(
+                [
+                    "copy", local_directory, stage_remote,
+                    "--files-from-raw", all_list,
+                    "--ignore-times",
+                    "--transfers", "4", "--checkers", "8",
+                    "--retries", "3", "--low-level-retries", "10",
+                    "--stats", "60s", "--stats-one-line", "-v",
+                ],
+                timeout=self.TRANSFER_TIMEOUT_BATCH,
+            )
+
+            staged: Dict[str, List[int]] = {}
+            prefix = stage_dir + "/"
+            for info in self.list_files(stage_dir):
+                key = self._norm_rel(info.remote_path)
+                key = key[len(prefix):] if key.startswith(prefix) else key
+                staged.setdefault(key, []).append(info.size_bytes)
+
+            problems = []
+            for rel, size in sizes.items():
+                got = staged.get(rel, [])
+                if len(got) != 1 or got[0] != size:
+                    problems.append(
+                        f"{rel}: staged copy {'missing' if not got else f'has size {got}'} (expected {size})"
+                    )
+            if problems:
+                head = f"MEGA batch upload incomplete (rclone exit {code}); nothing was replaced. "
+                return 0, 0, [head + p for p in problems[:20]] + (
+                    [f"... and {len(problems) - 20} more"] if len(problems) > 20 else []
+                )
+
+            if replaced:
+                old_list = os.path.join(tmp, "old.txt")
+                with open(old_list, "w", encoding="utf-8", newline="\n") as fh:
+                    for rel in replaced:
+                        fh.write(rel + "\n")
+                proc = self._run(
+                    ["delete", final_remote, "--files-from-raw", old_list],
+                    timeout=self.TRANSFER_TIMEOUT_BATCH,
+                )
+                if proc.returncode != 0:
+                    return 0, 0, [
+                        "MEGA could not remove the old copies; staged files were kept: "
+                        + (proc.stderr.strip() or proc.stdout.strip())[:300]
+                    ]
+
+        code = self._run_streaming(
+            ["move", stage_remote, final_remote, "--delete-empty-src-dirs", "--transfers", "4"],
+            timeout=self.TRANSFER_TIMEOUT_BATCH,
+        )
+        left = self.list_files(stage_dir)
+        if code != 0 or left:
+            return 0, 0, [
+                f"MEGA move into place failed (rclone exit {code}); {len(left)} file(s) remain in "
+                f"{stage_dir} and were kept"
+            ]
+        return len(sizes), sum(sizes.values()), []
+
+    TRANSFER_TIMEOUT_BATCH = TRANSFER_TIMEOUT
 
     def _stage_and_replace(
         self,
@@ -560,6 +707,7 @@ class MegaStorageProvider(StorageProviderProtocol):
                 remote_by_path.setdefault(self._norm_rel(info.remote_path), []).append(info)
 
             files = self._collect_local_files(local_directory)
+            pending = []   # (rel, size, existing_count) that need uploading
             for path in files:
                 rel = self._norm_rel(str(path.relative_to(local_directory)))
                 remote_rel = f"{remote_prefix}/{rel}" if remote_prefix else rel
@@ -577,18 +725,58 @@ class MegaStorageProvider(StorageProviderProtocol):
                 ):
                     skipped += 1
                     continue
+                pending.append((rel, size, len(existing)))
 
-                try:
-                    transferred = self._stage_and_replace(
-                        str(path), remote_directory, rel, existing_count=len(existing)
-                    )
-                    uploaded += 1
-                    bytes_transferred += transferred
-                    remote_by_path[remote_rel] = [StorageFileInfo(remote_path=remote_rel, size_bytes=size)]
-                except Exception as exc:
-                    failed += 1
-                    errors.append(f"{rel}: {exc}")
+            # Duplicated remote nodes need the careful per-file cleanup; everything else
+            # (new files and one-for-one replacements) goes through batched uploads.
+            can_batch = bool(remote_prefix)  # staging is a sibling folder, so a root is required
+            duplicated = [p for p in pending if p[2] > 1 or not can_batch]
+            batchable = [p for p in pending if p[2] <= 1 and can_batch]
+            print(
+                f"MEGA upload: {len(pending)} changed file(s) of {len(files)} "
+                f"({skipped} unchanged, {len(duplicated)} with duplicate remote copies)",
+                flush=True,
+            )
+
+            batches: List[List[tuple]] = []
+            current: List[tuple] = []
+            current_bytes = 0
+            for item in batchable:
+                if current and (len(current) >= self.UPLOAD_BATCH_FILES or current_bytes + item[1] > self.UPLOAD_BATCH_BYTES):
+                    batches.append(current)
+                    current, current_bytes = [], 0
+                current.append(item)
+                current_bytes += item[1]
+            if current:
+                batches.append(current)
+
+            for index, batch in enumerate(batches, 1):
+                print(f"MEGA upload: batch {index}/{len(batches)} ({len(batch)} file(s))", flush=True)
+                done, sent, batch_errors = self._upload_batch(local_directory, remote_directory, batch)
+                if batch_errors:
+                    failed += len(batch)
+                    errors.extend(batch_errors)
                     break
+                uploaded += done
+                bytes_transferred += sent
+                for rel, size, _ in batch:
+                    remote_rel = f"{remote_prefix}/{rel}" if remote_prefix else rel
+                    remote_by_path[remote_rel] = [StorageFileInfo(remote_path=remote_rel, size_bytes=size)]
+
+            if not errors:
+                for rel, size, existing_count in duplicated:
+                    remote_rel = f"{remote_prefix}/{rel}" if remote_prefix else rel
+                    try:
+                        transferred = self._stage_and_replace(
+                            str(Path(local_directory) / rel), remote_directory, rel, existing_count=existing_count
+                        )
+                        uploaded += 1
+                        bytes_transferred += transferred
+                        remote_by_path[remote_rel] = [StorageFileInfo(remote_path=remote_rel, size_bytes=size)]
+                    except Exception as exc:
+                        failed += 1
+                        errors.append(f"{rel}: {exc}")
+                        break
 
             if not errors:
                 existing_rels = set()
@@ -640,6 +828,8 @@ class MegaStorageProvider(StorageProviderProtocol):
         except Exception as exc:
             failed += 1
             errors.append(str(exc))
+
+        self._remove_empty_staging_dirs(remote_directory)
 
         result = self._result(
             start,
