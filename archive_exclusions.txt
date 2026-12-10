@@ -1,0 +1,4 @@
+# Items and subreddits that must never be archived (again).
+# One entry per line. Written by prune_archive.py / the "Delete from archive" workflow.
+#   abc123        a post or comment id
+#   r/SomeSub     every item from that subreddit

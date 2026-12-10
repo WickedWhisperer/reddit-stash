@@ -26,6 +26,7 @@ from utils.save_utils import (
 from utils.time_utilities import dynamic_sleep
 from utils.path_security import create_safe_path, create_reddit_file_path
 from .archive_index import canonical_item_key, iter_archive_index
+from .exclusions import is_excluded
 from .save_result import SaveResult, SaveStatus
 from .failure_tracker import clear_failure, record_failure
 
@@ -139,6 +140,9 @@ def save_to_file(
         subreddit_name = str(recovered_data.get("subreddit") or "unknown")
     else:
         subreddit_name = str(content.subreddit.display_name)
+
+    if is_excluded(file_id, subreddit_name):
+        return SaveResult(SaveStatus.SKIPPED)
 
     unique_key = canonical_item_key(file_id, subreddit_name, category)
     if unique_key in existing_files:

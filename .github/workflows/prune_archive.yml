@@ -1,0 +1,97 @@
+name: Delete from archive
+
+# Manual only. Deletes chosen posts/comments/media from the Dropbox or MEGA archive.
+# Report-only unless "apply" is ticked.
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Archive to delete from (dropbox = images, mega = videos)"
+        type: choice
+        options: [dropbox, mega]
+        default: dropbox
+      ids:
+        description: "Post/comment ids, comma or space separated (optional)"
+        type: string
+        default: ""
+      subreddit:
+        description: "Every item in this subreddit folder (optional)"
+        type: string
+        default: ""
+      media_only:
+        description: "Keep the Markdown, delete only media files"
+        type: boolean
+        default: false
+      exclude:
+        description: "Never archive these again (commits archive_exclusions.txt)"
+        type: boolean
+        default: true
+      apply:
+        description: "Really delete (off = report only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # only used to commit archive_exclusions.txt
+
+concurrency:
+  group: reddit-stash-storage
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      STORAGE_PROVIDER: ${{ inputs.provider }}
+      SETTINGS_FILE: ${{ inputs.provider == 'mega' && 'mega_settings.ini' || 'settings.ini' }}
+      DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+      DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+      DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+      MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+      MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+      MEGA_2FA: ${{ secrets.MEGA_2FA }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Install rclone with MEGA backend
+        if: ${{ inputs.provider == 'mega' }}
+        run: bash scripts/install_rclone_mega.sh
+      - name: Delete
+        env:
+          IDS: ${{ inputs.ids }}
+          SUBREDDIT: ${{ inputs.subreddit }}
+          MEDIA_ONLY: ${{ inputs.media_only }}
+          EXCLUDE: ${{ inputs.exclude }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          # Inputs go through env vars, never straight into the shell line.
+          args=()
+          if [ -n "$IDS" ]; then args+=(--ids "$IDS"); fi
+          if [ -n "$SUBREDDIT" ]; then args+=(--subreddit "$SUBREDDIT"); fi
+          if [ "$MEDIA_ONLY" = "true" ]; then args+=(--media-only); fi
+          if [ "$EXCLUDE" = "true" ] && [ "$MEDIA_ONLY" != "true" ]; then args+=(--exclude); fi
+          if [ "$APPLY" = "true" ]; then args+=(--apply); fi
+          python prune_archive.py "${args[@]}"
+      - name: Commit archive_exclusions.txt
+        if: ${{ inputs.apply && inputs.exclude && !inputs.media_only }}
+        run: |
+          if git diff --quiet -- archive_exclusions.txt; then
+            echo "No new exclusions."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add archive_exclusions.txt
+          git commit -m "Exclude deleted items from future archiving"
+          git push

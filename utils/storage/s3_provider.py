@@ -213,6 +213,14 @@ class S3StorageProvider:
                 return None
             raise
 
+    def delete_file(self, remote_path: str) -> bool:
+        """Delete one object. S3 deletes are idempotent, so existence is checked first."""
+        self._require_client()
+        if self.get_file_info(remote_path) is None:
+            return False
+        self._s3.delete_object(Bucket=self._bucket, Key=remote_path.lstrip("/"))
+        return True
+
     def file_exists(self, remote_path: str) -> bool:
         return self.get_file_info(remote_path) is not None
 
