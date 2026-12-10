@@ -8,7 +8,7 @@ yaml = pytest.importorskip("yaml")
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
-STORAGE_WRITERS = ["reddit_scraper.yml", "reddit-stash-mega-workflow.yml", "quarantine_duplicates.yml", "prune_archive.yml"]
+STORAGE_WRITERS = ["reddit_scraper.yml", "reddit-stash-mega-workflow.yml", "quarantine_duplicates.yml"]
 
 
 def _load(name):
@@ -59,3 +59,12 @@ def test_mega_settings_use_log_mode_and_do_not_share_the_dropbox_folder():
     assert mega["Settings"]["check_type"].upper() == "LOG"
     assert dropbox["Settings"]["check_type"].upper() == "LOG"
     assert mega["Settings"]["save_directory"] != dropbox["Settings"]["save_directory"]
+
+
+def test_prune_workflow_shares_the_storage_lock_and_takes_inputs_via_env():
+    wf = _load("prune_archive.yml")
+    assert wf["concurrency"]["group"] == "reddit-stash-storage"
+    assert wf["concurrency"]["cancel-in-progress"] is False
+    text = (WORKFLOWS / "prune_archive.yml").read_text(encoding="utf-8")
+    run_blocks = re.findall(r"run: \|\n((?:\s{10}.*\n)+)", text)
+    assert not any("${{ inputs." in block for block in run_blocks), "inputs must go through env vars"
