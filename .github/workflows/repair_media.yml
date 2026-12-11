@@ -84,8 +84,16 @@ jobs:
           if [ "$APPLY" = "true" ]; then args+=(--apply); fi
           if [ "${LIMIT:-0}" != "0" ]; then args+=(--limit "$LIMIT"); fi
           if [ -n "$SUBREDDIT" ]; then args+=(--subreddit "$SUBREDDIT"); fi
+          if [ "$APPLY" = "true" ]; then args+=(--changed-list changed.txt); fi
           python media_repair.py "${args[@]}"
       - name: Upload repaired files
         # Only after a successful download; partial repairs are kept even if some posts failed.
+        # Uploads just the files the repair wrote, not the whole restored Markdown tree.
         if: ${{ always() && inputs.apply && steps.download.outcome == 'success' && (steps.repair.outcome == 'success' || steps.repair.outcome == 'failure') }}
-        run: python storage_utils.py --upload
+        timeout-minutes: 120
+        run: |
+          if [ -s changed.txt ]; then
+            python storage_utils.py --upload --only-from changed.txt
+          else
+            echo "Nothing was repaired; nothing to upload."
+          fi

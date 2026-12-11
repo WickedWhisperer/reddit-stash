@@ -183,7 +183,48 @@ def cmd_download(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_upload(_: argparse.Namespace) -> int:
+def _tree_of_listed_files(local_dir: str, list_file: str, dest: str) -> int:
+    """Link (or copy) the files named in list_file into dest; returns how many."""
+    count = 0
+    root = os.path.realpath(local_dir)
+    with open(list_file, encoding="utf-8") as fh:
+        for line in fh:
+            rel = line.rstrip("\n")
+            if not rel:
+                continue
+            src = os.path.realpath(os.path.join(local_dir, rel))
+            if not src.startswith(root + os.sep) or not os.path.isfile(src):
+                raise ValueError(f"--only-from lists a file that is not in the archive: {rel}")
+            target = os.path.join(dest, rel)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            try:
+                os.link(src, target)
+            except OSError:
+                shutil.copy2(src, target)
+            count += 1
+    return count
+
+
+def cmd_upload(args: argparse.Namespace) -> int:
+    only_from = getattr(args, "only_from", None)
+    if only_from:
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="reddit-stash-upload-") as tmp:
+            try:
+                n = _tree_of_listed_files(_load_local_dir(), only_from, tmp)
+            except (OSError, ValueError) as exc:
+                print(f"Cannot use --only-from: {exc}")
+                return 1
+            if n == 0:
+                print("Nothing to upload (the list is empty).")
+                return 0
+            print(f"Uploading only the {n} file(s) listed in {only_from}.")
+            return _upload_tree(tmp)
+    return _upload_tree(None)
+
+
+def _upload_tree(override_dir: str | None) -> int:
     config = load_storage_config()
     provider = get_storage_provider(config)
     if provider is None:
@@ -191,7 +232,7 @@ def cmd_upload(_: argparse.Namespace) -> int:
         return 1
 
     _connect(provider)
-    local_dir = _load_local_dir()
+    local_dir = override_dir or _load_local_dir()
     check_type = _load_check_type()
     remote_dir = _remote_root_for(config.provider.value)
     name = provider.get_provider_name().upper()
@@ -224,6 +265,23 @@ def cmd_upload(_: argparse.Namespace) -> int:
     if errs:
         return _print_errors_and_fail(errs)
     print(f"Upload complete: {_summary(result)}")
+    return 0
+
+
+def cmd_empty_trash() -> int:
+    config = load_storage_config()
+    provider = get_storage_provider(config)
+    if provider is None:
+        print("No storage provider configured.")
+        return 1
+    if not hasattr(provider, "empty_trash"):
+        print(f"{provider.get_provider_name()} does not support --empty-trash.")
+        return 1
+    _connect(provider)
+    remote_dir = _remote_root_for(config.provider.value)
+    provider._remove_empty_staging_dirs(remote_dir)  # empty per-upload folders left by older runs
+    provider.empty_trash()
+    print("Rubbish bin emptied and empty staging folders removed.")
     return 0
 
 
@@ -319,10 +377,20 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--download", action="store_true", help="Download from configured storage")
     group.add_argument("--upload", action="store_true", help="Upload to configured storage")
+    group.add_argument(
+        "--empty-trash",
+        action="store_true",
+        help="Permanently empty the cloud rubbish bin (MEGA only; it counts against your quota)",
+    )
     group.add_argument("--migrate", action="store_true", help="Migrate between providers")
     parser.add_argument("--source", choices=["dropbox", "s3", "mega"])
     parser.add_argument("--target", choices=["dropbox", "s3", "mega"])
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument(
+        "--only-from",
+        metavar="FILE",
+        help="with --upload: upload only the archive-relative paths listed in FILE (one per line)",
+    )
     parser.add_argument(
         "--check-type",
         choices=["LOG", "DIR", "MARKDOWN"],
@@ -332,6 +400,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.download:
         return cmd_download(args)
+    if args.empty_trash:
+        return cmd_empty_trash()
     if args.upload:
         return cmd_upload(args)
     if args.migrate:
