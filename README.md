@@ -281,7 +281,7 @@ Before proceeding with any installation method, ensure that you have set the Red
 
 #### GitHub Action Installation (Recommended)
 
-**Note:** Cloud storage is optional for local runs. The scheduled GitHub Actions workflow requires a `STORAGE_PROVIDER` secret set to `dropbox`, `s3`, or `mega`, because hosted runners are ephemeral. See the [Dropbox App setup](#setting-up-dropbox-app), [Setting Up AWS S3](#setting-up-aws-s3), or MEGA instructions above. The workflow runs on its configured UTC schedule and syncs the archive to the selected provider.
+**Note:** Cloud storage is optional for local runs. The main scheduled workflow syncs to Dropbox, or to S3 when the `STORAGE_PROVIDER` secret is `s3`; MEGA is handled by its own workflow. See the [Dropbox App setup](#setting-up-dropbox-app), [Setting Up AWS S3](#setting-up-aws-s3), or MEGA instructions above. The workflow runs on its configured UTC schedule and syncs the archive to the selected provider.
 
 1. **Fork this repository**.
 

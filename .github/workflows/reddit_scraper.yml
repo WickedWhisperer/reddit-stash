@@ -27,6 +27,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
+      # This workflow feeds the Dropbox (images) or S3 archive. MEGA (videos) has
+      # its own workflow, so a STORAGE_PROVIDER secret left at "mega" must not
+      # turn this one into a second MEGA run that leaves Dropbox empty.
       - name: Detect storage provider
         id: storage
         env:
@@ -35,7 +38,11 @@ jobs:
         run: |
           provider="$(printf '%s' "$STORAGE_PROVIDER" | tr '[:upper:]' '[:lower:]' | xargs)"
           case "$provider" in
-            dropbox|s3|mega)
+            dropbox|s3)
+              ;;
+            mega|"")
+              echo "::notice::MEGA is handled by the MEGA workflow. This workflow is using Dropbox."
+              provider=dropbox
               ;;
             *)
               echo "::error::STORAGE_PROVIDER must be dropbox, mega, or s3. Got: '$provider'"
@@ -44,16 +51,12 @@ jobs:
           esac
           echo "provider=$provider" >> "$GITHUB_OUTPUT"
           echo "Using storage provider: $provider"
-      - name: Install rclone with MEGA backend
-        if: steps.storage.outputs.provider == 'mega'
-        run: bash scripts/install_rclone_mega.sh
 
       - name: Verify critical scripts exist
         run: |
           test -f reddit_stash.py
           test -f storage_utils.py
-          test -f utils/storage/mega_provider.py
-          test -f scripts/install_rclone_mega.sh
+          test -f utils/storage/dropbox_provider.py
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -87,9 +90,6 @@ jobs:
           DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
-          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
-          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
-          MEGA_2FA: ${{ secrets.MEGA_2FA }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
@@ -106,9 +106,6 @@ jobs:
           REDDIT_USERNAME: ${{ secrets.REDDIT_USERNAME }}
           REDDIT_PASSWORD: ${{ secrets.REDDIT_PASSWORD }}
           IMGUR_CLIENT_IDS: ${{ secrets.IMGUR_CLIENT_IDS }}
-          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
-          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
-          MEGA_2FA: ${{ secrets.MEGA_2FA }}
           DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
@@ -128,9 +125,6 @@ jobs:
           DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
-          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
-          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
-          MEGA_2FA: ${{ secrets.MEGA_2FA }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
