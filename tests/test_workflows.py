@@ -1,5 +1,7 @@
 """Static checks on the GitHub Actions setup (no network, no secrets)."""
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -68,3 +70,19 @@ def test_prune_workflow_shares_the_storage_lock_and_takes_inputs_via_env():
     text = (WORKFLOWS / "prune_archive.yml").read_text(encoding="utf-8")
     run_blocks = re.findall(r"run: \|\n((?:\s{10}.*\n)+)", text)
     assert not any("${{ inputs." in block for block in run_blocks), "inputs must go through env vars"
+
+
+@pytest.mark.parametrize(
+    "secret, expected",
+    [("dropbox", "dropbox"), ("mega", "dropbox"), (" MEGA ", "dropbox"), ("", "dropbox"), ("s3", "s3")],
+)
+def test_main_workflow_never_becomes_a_second_mega_run(secret, expected, tmp_path):
+    steps = _load("reddit_scraper.yml")["jobs"]["run-script"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "storage")
+    output = tmp_path / "output"
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script],
+        env={**os.environ, "STORAGE_PROVIDER": secret, "GITHUB_OUTPUT": str(output)},
+        check=True,
+    )
+    assert output.read_text().strip() == f"provider={expected}"
